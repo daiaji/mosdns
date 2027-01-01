@@ -76,6 +76,10 @@ type UpstreamConfig struct {
 	EnableHTTP3        bool `yaml:"enable_http3"`
 	InsecureSkipVerify bool `yaml:"insecure_skip_verify"`
 
+	// Method is the HTTP method of a DoH upstream: "get" (default), "post"
+	// or "auto". It is rejected for non-https upstreams.
+	Method string `yaml:"method"`
+
 	Socks5       string `yaml:"socks5"`
 	SoMark       int    `yaml:"so_mark"`
 	BindToDevice string `yaml:"bind_to_device"`
@@ -150,6 +154,7 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 			IdleTimeout:    time.Duration(c.IdleTimeout) * time.Second,
 			EnablePipeline: c.EnablePipeline,
 			EnableHTTP3:    c.EnableHTTP3,
+			DoHMethod:      c.Method,
 			Bootstrap:      c.Bootstrap,
 			BootstrapVer:   c.BootstrapVer,
 			TLSConfig: &tls.Config{

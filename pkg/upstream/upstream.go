@@ -100,6 +100,16 @@ type Opt struct {
 	// Note: There is no fallback. Make sure the server supports it.
 	EnableHTTP3 bool
 
+	// DoHMethod specifies the HTTP method of a DoH upstream. Available for
+	// https upstream only, including HTTP/3 via EnableHTTP3. One of:
+	//   - "get" (default): the query is sent in the "dns" URL parameter.
+	//   - "post": the query is sent as the request body.
+	//   - "auto": GET is tried first, and if the server rejects the method
+	//     (HTTP 403/405), POST is used and remembered for this upstream.
+	//     A 403 from a WAF/ACL also triggers this fallback.
+	// An empty value means "get".
+	DoHMethod string
+
 	// Bootstrap specifies a plain dns server to solve the
 	// upstream server domain address.
 	// It must be an IP address. Port is optional.
@@ -151,6 +161,8 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		addrURL.Scheme = addrURL.Scheme[:3]
 		opt.EnablePipeline = true
 	case "h3":
+		// Normalize h3:// to https:// + HTTP/3 so the DoH method check below
+		// sees https.
 		addrURL.Scheme = "https"
 		opt.EnableHTTP3 = true
 	}
@@ -158,6 +170,20 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 	// If host is a ipv6 without port, it will be in []. This will cause err when
 	// split and join address and port. Try to remove brackets now.
 	addrUrlHost := tryTrimIpv6Brackets(addrURL.Host)
+
+	// The HTTP method option only makes sense for DoH. Validate it before
+	// constructing dialers and transports so a bad method fails fast.
+	rawDoHMethod := strings.TrimSpace(opt.DoHMethod)
+	var dohMethod doh.Method
+	if len(rawDoHMethod) > 0 {
+		if addrURL.Scheme != "https" {
+			return nil, fmt.Errorf("doh method %q is not supported by %s upstream", rawDoHMethod, addrURL.Scheme)
+		}
+		dohMethod, err = doh.ParseMethod(rawDoHMethod)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	dialer := &net.Dialer{
 		Control: getSocketControlFunc(socketOpts{
@@ -471,7 +497,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			t = t1
 		}
 
-		u, err := doh.NewUpstream(addrURL.String(), t, opt.Logger)
+		u, err := doh.NewUpstream(addrURL.String(), t, opt.Logger, dohMethod)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create doh upstream, %w", err)
 		}

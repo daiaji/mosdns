@@ -250,3 +250,35 @@ func TestTryTrimIpv6Brackets(t *testing.T) {
 		}
 	}
 }
+
+func TestNewUpstreamDoHMethod(t *testing.T) {
+	if _, err := NewUpstream("udp://127.0.0.1:53", Opt{DoHMethod: "post"}); err == nil {
+		t.Fatal("doh method on a udp upstream was accepted")
+	}
+	if _, err := NewUpstream("tls://127.0.0.1:853", Opt{DoHMethod: "auto"}); err == nil {
+		t.Fatal("doh method on a tls upstream was accepted")
+	}
+	if _, err := NewUpstream("https://127.0.0.1/dns-query", Opt{DoHMethod: "bogus"}); err == nil {
+		t.Fatal("invalid doh method was accepted")
+	}
+	if _, err := NewUpstream("udp://127.0.0.1:53", Opt{DoHMethod: "   "}); err != nil {
+		t.Fatalf("whitespace doh method on a udp upstream should be treated as unset: %v", err)
+	}
+	ws, err := NewUpstream("https://127.0.0.1/dns-query", Opt{DoHMethod: "   "})
+	if err != nil {
+		t.Fatalf("whitespace doh method on https failed: %v", err)
+	}
+	_ = ws.Close()
+
+	u, err := NewUpstream("https://127.0.0.1/dns-query", Opt{})
+	if err != nil {
+		t.Fatalf("default https upstream failed: %v", err)
+	}
+	_ = u.Close()
+
+	h3u, err := NewUpstream("h3://127.0.0.1/dns-query", Opt{DoHMethod: "post"})
+	if err != nil {
+		t.Fatalf("h3 upstream with method: %v", err)
+	}
+	_ = h3u.Close()
+}

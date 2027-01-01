@@ -20,13 +20,17 @@
 package doh
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	urlpkg "net/url"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
@@ -42,15 +46,93 @@ const (
 
 var nopLogger = zap.NewNop()
 
+// Method is the HTTP method used to send a DoH query (RFC 8484).
+type Method uint32
+
+const (
+	// MethodGet sends the query in the "dns" URL parameter (base64url).
+	MethodGet Method = iota
+	// MethodPost sends the query as the request body.
+	MethodPost
+	// MethodAuto starts with GET and falls back to POST when the server
+	// rejects the request method, remembering the method that works.
+	MethodAuto
+)
+
+func (m Method) String() string {
+	switch m {
+	case MethodPost:
+		return "post"
+	case MethodAuto:
+		return "auto"
+	default:
+		return "get"
+	}
+}
+
+// ParseMethod parses a method name. An empty name means MethodGet.
+func ParseMethod(s string) (Method, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "get":
+		return MethodGet, nil
+	case "post":
+		return MethodPost, nil
+	case "auto":
+		return MethodAuto, nil
+	}
+	return MethodGet, fmt.Errorf("invalid doh method %q, must be get, post or auto", s)
+}
+
+// switchTo returns the method to try after m was rejected.
+func (m Method) switchTo() Method {
+	if m == MethodPost {
+		return MethodGet
+	}
+	return MethodPost
+}
+
+// statusErr is a non-200 response.
+type statusErr struct {
+	code int
+	msg  string
+}
+
+func (e *statusErr) Error() string { return e.msg }
+
+// methodRejected reports whether err means that the server refused the HTTP
+// method instead of the DNS query. Servers that implement only one method
+// usually answer the other one with 403 or 405. HTTP 400 is not a method
+// signal: it means the request was understood but malformed, so switching the
+// method would only change the traffic profile for nothing. Network errors,
+// timeouts and 5xx responses do not tell anything about the method either and
+// must not cause a switch.
+func methodRejected(err error) bool {
+	var se *statusErr
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.code {
+	case http.StatusForbidden, http.StatusMethodNotAllowed:
+		return true
+	}
+	return false
+}
+
 // Upstream is a DNS-over-HTTPS (RFC 8484) upstream.
 type Upstream struct {
 	rt          http.RoundTripper
 	logger      *zap.Logger // non-nil
 	urlTemplate *urlpkg.URL
 	reqTemplate *http.Request
+	method      Method
+	// current is the method that currently works for MethodAuto. It is only
+	// updated by exchange() and only meaningful when method is MethodAuto.
+	current atomic.Uint32
 }
 
-func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Upstream, error) {
+// NewUpstream creates a DoH upstream. method is normalized to MethodGet if it
+// is not a valid Method value.
+func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger, method Method) (*Upstream, error) {
 	req, err := http.NewRequest(http.MethodGet, endPoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse http request, %w", err)
@@ -62,11 +144,17 @@ func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Up
 	if logger == nil {
 		logger = nopLogger
 	}
+	switch method {
+	case MethodPost, MethodAuto:
+	default:
+		method = MethodGet
+	}
 	return &Upstream{
 		rt:          rt,
 		logger:      logger,
 		urlTemplate: req.URL,
 		reqTemplate: req,
+		method:      method,
 	}, nil
 }
 
@@ -75,9 +163,12 @@ var (
 )
 
 func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, error) {
-	bp := pool.GetBuf(len(q))
-	defer pool.ReleaseBuf(bp)
-	wire := *bp
+	if len(q) < dnsutils.DnsHeaderLen {
+		return nil, dnsutils.ErrPayloadTooSmall
+	}
+	// The wire copy must be made before the goroutine below starts, because
+	// the caller is allowed to reuse q as soon as ExchangeContext returns.
+	wire := make([]byte, len(q))
 	copy(wire, q)
 
 	// In order to maximize HTTP cache friendliness, DoH clients using media
@@ -85,18 +176,10 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, erro
 	// as "application/dns-message", SHOULD use a DNS ID of 0 in every DNS
 	// request.
 	// https://tools.ietf.org/html/rfc8484#section-4.1
+	//
+	// RFC 8484 4.1 applies the same rule to POST bodies.
 	wire[0] = 0
 	wire[1] = 0
-
-	queryLen := 4 + base64.RawURLEncoding.EncodedLen(len(wire))
-	queryBuf := make([]byte, queryLen)
-
-	p := 0
-	p += copy(queryBuf, "dns=")
-
-	// Padding characters for base64url MUST NOT be included.
-	// See: https://tools.ietf.org/html/rfc8484#section-6.
-	base64.RawURLEncoding.Encode(queryBuf[p:], wire)
 
 	type res struct {
 		r   *[]byte
@@ -111,7 +194,7 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, erro
 		// reduces the connection reuse efficiency.
 		ctx, cancel := context.WithTimeout(context.Background(), defaultDoHTimeout)
 		defer cancel()
-		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
+		r, err := u.exchange(ctx, wire)
 		if err != nil {
 			u.logger.Check(zap.WarnLevel, "exchange failed").Write(zap.Error(err))
 		}
@@ -131,11 +214,47 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, erro
 	}
 }
 
-func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, error) {
-	req := u.reqTemplate.WithContext(ctx)
-	req.URL = new(urlpkg.URL)
-	*req.URL = *u.urlTemplate
-	req.URL.RawQuery = dnsQuery
+// exchange sends wire according to the configured method. For MethodAuto it
+// tries the remembered method first, then the other one if the server rejected
+// the request method, and remembers the method that finally worked.
+func (u *Upstream) exchange(ctx context.Context, wire []byte) (*[]byte, error) {
+	if u.method != MethodAuto {
+		return u.do(ctx, u.method, wire)
+	}
+
+	m := Method(u.current.Load())
+	if m != MethodPost {
+		m = MethodGet
+	}
+	var lastErr error
+	for range 2 {
+		r, err := u.do(ctx, m, wire)
+		if err == nil {
+			if stored := Method(u.current.Load()); stored != m {
+				if u.current.CompareAndSwap(uint32(stored), uint32(m)) {
+					u.logger.Info("doh method switched",
+						zap.Stringer("from", stored),
+						zap.Stringer("to", m),
+						zap.Stringer("url", u.urlTemplate),
+					)
+				}
+			}
+			return r, nil
+		}
+		if !methodRejected(err) {
+			return nil, err
+		}
+		lastErr = err
+		m = m.switchTo()
+	}
+	return nil, lastErr
+}
+
+func (u *Upstream) do(ctx context.Context, m Method, wire []byte) (*[]byte, error) {
+	req, err := u.newRequest(ctx, m, wire)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := u.rt.RoundTrip(req)
 	if err != nil {
 		return nil, fmt.Errorf("http request failed: %w", err)
@@ -145,10 +264,14 @@ func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, erro
 	// check status code
 	if resp.StatusCode != http.StatusOK {
 		body1k, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		if body1k != nil {
-			return nil, fmt.Errorf("bad http status codes %d with body [%s]", resp.StatusCode, body1k)
+		// Drain the rest of a bounded error body so an HTTP/1.1 connection can
+		// be reused; larger bodies still fall back to closing the connection.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		msg := fmt.Sprintf("bad http status codes %d", resp.StatusCode)
+		if len(body1k) > 0 {
+			msg += fmt.Sprintf(" with body [%s]", body1k)
 		}
-		return nil, fmt.Errorf("bad http status codes %d", resp.StatusCode)
+		return nil, &statusErr{code: resp.StatusCode, msg: msg}
 	}
 
 	bb := bufPool4k.Get()
@@ -163,4 +286,39 @@ func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, erro
 	payload := pool.GetBuf(bb.Len())
 	copy(*payload, bb.Bytes())
 	return payload, nil
+}
+
+func (u *Upstream) newRequest(ctx context.Context, m Method, wire []byte) (*http.Request, error) {
+	if m == MethodPost {
+		req := u.reqTemplate.Clone(ctx)
+		req.Method = http.MethodPost
+		req.Body = io.NopCloser(bytes.NewReader(wire))
+		req.ContentLength = int64(len(wire))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(wire)), nil
+		}
+		req.Header["Accept"] = []string{"application/dns-message"}
+		req.Header["Content-Type"] = []string{"application/dns-message"}
+		req.Header["User-Agent"] = nil
+		return req, nil
+	}
+
+	queryLen := 4 + base64.RawURLEncoding.EncodedLen(len(wire))
+	queryBuf := make([]byte, queryLen)
+	p := 0
+	p += copy(queryBuf, "dns=")
+
+	// Padding characters for base64url MUST NOT be included.
+	// See: https://tools.ietf.org/html/rfc8484#section-6.
+	base64.RawURLEncoding.Encode(queryBuf[p:], wire)
+
+	req := u.reqTemplate.Clone(ctx)
+	req.URL = new(urlpkg.URL)
+	*req.URL = *u.urlTemplate
+	rawQuery := utils.BytesToStringUnsafe(queryBuf)
+	if u.urlTemplate.RawQuery != "" {
+		rawQuery = u.urlTemplate.RawQuery + "&" + rawQuery
+	}
+	req.URL.RawQuery = rawQuery
+	return req, nil
 }
