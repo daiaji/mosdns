@@ -22,20 +22,31 @@ package black_hole
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"strings"
+
+	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
-	"net/netip"
-	"strings"
 )
 
 const PluginType = "black_hole"
 
 func init() {
+	coremain.RegNewPluginFunc(PluginType, Init, func() any { return new(Args) })
 	sequence.MustRegExecQuickSetup(PluginType, QuickSetup)
 }
 
 var _ sequence.Executable = (*BlackHole)(nil)
+
+type Args struct {
+	IPs []string `yaml:"ips"`
+}
+
+func Init(bp *coremain.BP, args any) (any, error) {
+	return NewBlackHole(args.(*Args).IPs)
+}
 
 type BlackHole struct {
 	ipv4 []netip.Addr
