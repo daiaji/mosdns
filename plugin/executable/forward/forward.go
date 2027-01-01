@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"strings"
 	"time"
 
@@ -79,6 +80,14 @@ type UpstreamConfig struct {
 	// Method is the HTTP method of a DoH upstream: "get" (default), "post"
 	// or "auto". It is rejected for non-https upstreams.
 	Method string `yaml:"method"`
+
+	// TLS options shared by DoT, DoH, DoH3 and DoQ upstreams.
+	// TLSCA verifies the upstream server certificate; when empty the system
+	// roots are used. TLSClientCert/TLSClientKey enable mTLS and must be set
+	// together.
+	TLSCA         string `yaml:"tls_ca"`
+	TLSClientCert string `yaml:"tls_client_cert"`
+	TLSClientKey  string `yaml:"tls_client_key"`
 
 	Socks5       string `yaml:"socks5"`
 	SoMark       int    `yaml:"so_mark"`
@@ -144,6 +153,30 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 			return nil, fmt.Errorf("#%d upstream invalid args, addr is required", i)
 		}
 		applyGlobal(&c)
+		c.TLSCA = strings.TrimSpace(c.TLSCA)
+		c.TLSClientCert = strings.TrimSpace(c.TLSClientCert)
+		c.TLSClientKey = strings.TrimSpace(c.TLSClientKey)
+
+		if c.TLSCA != "" || c.TLSClientCert != "" || c.TLSClientKey != "" {
+			usesTLS, scheme, modeErr := upstreamTLSMode(c.Addr)
+			if modeErr != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("#%d upstream invalid address: %w", i, modeErr)
+			}
+			if !usesTLS {
+				_ = f.Close()
+				return nil, fmt.Errorf("#%d upstream uses %s protocol, which does not support TLS options", i, scheme)
+			}
+		}
+		if c.InsecureSkipVerify && c.TLSCA != "" {
+			opt.Logger.Warn("tls_ca is ignored when insecure_skip_verify is true", zap.String("addr", c.Addr))
+		}
+
+		tlsConfig, err := newUpstreamTLSConfig(c)
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("#%d upstream invalid tls config: %w", i, err)
+		}
 
 		uw := newWrapper(i, c, opt.MetricsTag)
 		uOpt := upstream.Opt{
@@ -157,12 +190,9 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 			DoHMethod:      c.Method,
 			Bootstrap:      c.Bootstrap,
 			BootstrapVer:   c.BootstrapVer,
-			TLSConfig: &tls.Config{
-				InsecureSkipVerify: c.InsecureSkipVerify,
-				ClientSessionCache: tls.NewLRUClientSessionCache(4),
-			},
-			Logger:        opt.Logger,
-			EventObserver: uw,
+			TLSConfig:      tlsConfig,
+			Logger:         opt.Logger,
+			EventObserver:  uw,
 		}
 
 		u, err := upstream.NewUpstream(c.Addr, uOpt)
@@ -183,6 +213,53 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 	}
 
 	return f, nil
+}
+
+// newUpstreamTLSConfig builds the TLS client config for one upstream. The
+// client certificate is optional; when present it is sent for mTLS.
+func newUpstreamTLSConfig(c UpstreamConfig) (*tls.Config, error) {
+	if (c.TLSClientCert == "") != (c.TLSClientKey == "") {
+		return nil, errors.New("tls_client_cert and tls_client_key must be set together")
+	}
+
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: c.InsecureSkipVerify,
+		ClientSessionCache: tls.NewLRUClientSessionCache(4),
+	}
+
+	if c.TLSCA != "" {
+		rootCAs, err := utils.LoadCertPool([]string{c.TLSCA})
+		if err != nil {
+			return nil, fmt.Errorf("failed to load tls_ca: %w", err)
+		}
+		tlsConfig.RootCAs = rootCAs
+	}
+
+	if c.TLSClientCert != "" {
+		cert, err := tls.LoadX509KeyPair(c.TLSClientCert, c.TLSClientKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load tls_client_cert/key: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
+
+	return tlsConfig, nil
+}
+
+func upstreamTLSMode(addr string) (bool, string, error) {
+	if !strings.Contains(addr, "://") {
+		return false, "udp", nil
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return false, "", fmt.Errorf("invalid upstream address %q: %w", addr, err)
+	}
+	switch u.Scheme {
+	case "tls", "https", "quic", "doq", "h3", "tls+pipeline":
+		return true, u.Scheme, nil
+	default:
+		return false, u.Scheme, nil
+	}
 }
 
 func (f *Forward) RegisterMetricsTo(r prometheus.Registerer) error {
