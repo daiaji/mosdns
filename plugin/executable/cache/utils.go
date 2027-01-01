@@ -28,7 +28,9 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
+	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/miekg/dns"
 	"golang.org/x/exp/constraints"
 )
@@ -39,11 +41,19 @@ var seed = maphash.MakeSeed()
 
 // cacheKeyVersion is part of every key. Bump it whenever the key layout or
 // the meaning of its parts changes so stale entries cannot collide.
-const cacheKeyVersion = 5
+const cacheKeyVersion = 6
 
 // clientOptKeyTTLMask keeps only the EDNS version and the DO bit of the client
 // OPT. The extended RCODE and the Z bits are not part of the query's meaning.
 const clientOptKeyTTLMask = 0x00FF8000
+
+// keyPackBufSize 是打包 key 用的暂存缓冲大小。报文或 client OPT 大于它时
+// 会退化为一次显式分配，结果不变。
+const keyPackBufSize = 1024
+
+// maxKeyOptRRSize 是一条 OPT RR 的最大线长：11 字节固定头（根名 1、类型 2、
+// UDP 长度 2、TTL 4、RDLENGTH 2）加 65535 字节选项数据。
+const maxKeyOptRRSize = 11 + dns.MaxMsgSize
 
 func (k key) Sum() uint64 {
 	return maphash.String(seed, string(k))
@@ -60,16 +70,36 @@ func isVolatileClientOpt(code uint16) bool {
 	return false
 }
 
-// packClientOptKey returns the key material of the client's OPT RR, or nil if
-// the client did not send one.
-//
-// Only semantic fields are kept: the DO bit, the EDNS version and every option
-// except the volatile ones (RFC 8467 padding is random per query; a cookie is
-// tied to one client and never affects a cached answer). The advertised UDP
-// payload size is dropped as well, because truncation happens per client after
-// the cache (server_handler.EntryHandler). Packing the OPT inside a temporary
-// DNS message is lossless for every EDNS0 implementation supported by
-// miekg/dns, unlike an option's String method.
+// hasOptionCode reports whether opt carries an option with the given code.
+func hasOptionCode(opt *dns.OPT, code uint16) bool {
+	if opt == nil {
+		return false
+	}
+	for _, o := range opt.Option {
+		if o.Option() == code {
+			return true
+		}
+	}
+	return false
+}
+
+// skipKeyOpt reports whether o must be left out of the cache key material.
+// Volatile options never take part. A client option whose code already exists
+// in the effective query OPT is dropped too: the effective query decides the
+// upstream answer, so keeping both would split one cache entry per client
+// value for data that never reaches the upstream (ecs_handler with send: true
+// or forward_edns0opt already wrote the effective option into Q()).
+func skipKeyOpt(o dns.EDNS0, representedBy *dns.OPT) bool {
+	code := o.Option()
+	if isVolatileClientOpt(code) {
+		return true
+	}
+	return representedBy != nil && hasOptionCode(representedBy, code)
+}
+
+// packEDNS0Option returns the wire form of one EDNS0 option. Packing the
+// option inside a temporary DNS message is lossless for every EDNS0
+// implementation supported by miekg/dns, unlike an option's String method.
 func packEDNS0Option(o dns.EDNS0) []byte {
 	opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
 	opt.Option = []dns.EDNS0{o}
@@ -81,27 +111,50 @@ func packEDNS0Option(o dns.EDNS0) []byte {
 	return b
 }
 
-func normalizeEDNSOptions(opt *dns.OPT) {
-	if opt == nil {
-		return
+// normalizeOptHdr drops the OPT header fields that carry no query meaning: the
+// advertised UDP payload size (truncation happens per client after the cache,
+// see server_handler.EntryHandler) and the extended RCODE / Z bits.
+func normalizeOptHdr(hdr dns.RR_Header) dns.RR_Header {
+	hdr.Class = 0
+	hdr.Ttl &= clientOptKeyTTLMask
+	return hdr
+}
+
+// normalizedOpts returns the options that take part in the cache key, in a
+// canonical order. representedBy is the OPT of the effective query, or nil:
+// options whose code already appears there are dropped, see skipKeyOpt.
+//
+// The input is never modified. When it is already canonical the input slice is
+// returned as-is, so the common case allocates nothing.
+func normalizedOpts(options []dns.EDNS0, representedBy *dns.OPT) []dns.EDNS0 {
+	canonical := true
+	for i, o := range options {
+		if skipKeyOpt(o, representedBy) || (i > 0 && options[i-1].Option() >= o.Option()) {
+			canonical = false
+			break
+		}
 	}
-	options := opt.Option[:0]
-	for _, o := range opt.Option {
-		if isVolatileClientOpt(o.Option()) {
+	if canonical {
+		return options
+	}
+
+	filtered := make([]dns.EDNS0, 0, len(options))
+	for _, o := range options {
+		if skipKeyOpt(o, representedBy) {
 			continue
 		}
-		options = append(options, o)
+		filtered = append(filtered, o)
 	}
 	// EDNS option order carries no meaning; normalize it so [ECS, NSID] and
 	// [NSID, ECS] share one cache entry.
-	sort.SliceStable(options, func(i, j int) bool {
-		return options[i].Option() < options[j].Option()
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return filtered[i].Option() < filtered[j].Option()
 	})
 	// Multiple options may share one code (for example EDNS0_LOCAL). Order
 	// between them is also meaningless, so sort equal-code groups by wire bytes.
-	for i := 0; i < len(options); {
+	for i := 0; i < len(filtered); {
 		j := i + 1
-		for j < len(options) && options[j].Option() == options[i].Option() {
+		for j < len(filtered) && filtered[j].Option() == filtered[i].Option() {
 			j++
 		}
 		if j-i > 1 {
@@ -110,41 +163,71 @@ func normalizeEDNSOptions(opt *dns.OPT) {
 				wire []byte
 			}
 			group := make([]keyedOption, j-i)
-			for k, o := range options[i:j] {
+			for k, o := range filtered[i:j] {
 				group[k] = keyedOption{opt: o, wire: packEDNS0Option(o)}
 			}
 			sort.SliceStable(group, func(a, b int) bool {
 				return bytes.Compare(group[a].wire, group[b].wire) < 0
 			})
 			for k := range group {
-				options[i+k] = group[k].opt
+				filtered[i+k] = group[k].opt
 			}
 		}
 		i = j
 	}
-	opt.Option = options
+	return filtered
 }
 
-// normalizeOpt drops non-semantic OPT fields and normalizes option order.
-func normalizeOpt(opt *dns.OPT) {
-	if opt == nil {
-		return
+// keyView is the scratch state of one getMsgKey call. Everything that needs a
+// stable address lives in this single allocation, so building a key costs one
+// allocation no matter how many parts are normalized.
+type keyView struct {
+	msg       dns.Msg
+	queryOpt  dns.OPT
+	clientOpt dns.OPT
+	question  [1]dns.Question
+	extra     [4]dns.RR
+}
+
+// extraSlice returns a slice for n additional records, reusing the view's
+// backing array when it is big enough.
+func (v *keyView) extraSlice(n int) []dns.RR {
+	if n <= len(v.extra) {
+		return v.extra[:n]
 	}
-	opt.SetUDPSize(0)
-	opt.Hdr.Ttl &= clientOptKeyTTLMask
-	normalizeEDNSOptions(opt)
+	return make([]dns.RR, n)
 }
 
-func packClientOptKey(opt *dns.OPT) ([]byte, error) {
+// packClientOptKey writes the key material of the client's OPT RR into scratch
+// and returns it, or nil if the client did not send one. queryOpt is the OPT of
+// the effective query; keyOpt is scratch owned by the caller.
+//
+// Only fields that can affect the answer are kept: the DO bit and the EDNS
+// version (see clientOptKeyTTLMask) plus the options that are neither volatile
+// nor already present in queryOpt (see skipKeyOpt).
+//
+// dns.PackRR is used instead of packing a temporary dns.Msg: a message pack
+// calls OPT.len(), which packs every EDNS0 option a second time just to size
+// the buffer.
+func packClientOptKey(opt *dns.OPT, queryOpt *dns.OPT, keyOpt *dns.OPT, scratch []byte) ([]byte, error) {
 	if opt == nil {
 		return nil, nil
 	}
 
-	keyOpt := dns.Copy(opt).(*dns.OPT)
-	normalizeOpt(keyOpt)
-
-	m := &dns.Msg{Extra: []dns.RR{keyOpt}}
-	return m.Pack()
+	keyOpt.Hdr = normalizeOptHdr(opt.Hdr)
+	keyOpt.Option = normalizedOpts(opt.Option, queryOpt)
+	end, err := dns.PackRR(keyOpt, scratch, 0, nil, false)
+	if err != nil {
+		// The options do not fit the pooled buffer. Sizing the buffer for the
+		// largest possible OPT record is rare enough to just allocate.
+		big := make([]byte, maxKeyOptRRSize)
+		end, err = dns.PackRR(keyOpt, big, 0, nil, false)
+		if err != nil {
+			return nil, err
+		}
+		return big[:end], nil
+	}
+	return scratch[:end], nil
 }
 
 // getMsgKey returns a key for the query that is effective at the cache's
@@ -156,46 +239,73 @@ func packClientOptKey(opt *dns.OPT) ([]byte, error) {
 // EDNS options inserted by plugins before cache (notably ECS). Client EDNS is
 // included separately because query_context keeps it outside Q(); see
 // packClientOptKey for the fields that are used. ClientOpt() carries the
-// original client OPT, including its raw ECS, so clients with different
-// original ECS stay in separate cache entries even when a preceding plugin
-// (for example ecs_handler) has normalized the effective query ECS.
+// original client OPT, so a client ECS that the effective query does not
+// carry still separates cache entries.
 func getMsgKey(qCtx *query_context.Context) string {
 	q := qCtx.Q()
 	if q.Response || q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 {
 		return ""
 	}
 
-	keyQuery := q.Copy()
-	keyQuery.Id = 0
-	keyQuery.Compress = false
+	// view.msg 是 q 的只读视图：共享 q 的切片，只把需要归一化的两块
+	// （QNAME 和 OPT）换成 view 里的临时副本。q 本身不会被改动。
+	view := new(keyView)
+	view.question[0] = q.Question[0]
 	// QNAME comparison is case-insensitive (ASCII only per RFC 1035/4343);
-	// normalize the copy used for the key so 0x20-randomized queries still
-	// hit the cache.
-	keyQuery.Question[0].Name = toLowerASCII(keyQuery.Question[0].Name)
-	// The effective query OPT can be modified by plugins before cache. Drop
-	// volatile options and normalize order just like the client OPT key.
-	normalizeOpt(keyQuery.IsEdns0())
-	queryWire, err := keyQuery.Pack()
+	// normalize the view so 0x20-randomized queries still hit the cache.
+	view.question[0].Name = toLowerASCII(view.question[0].Name)
+
+	queryOpt := q.IsEdns0()
+	extra := q.Extra
+	if queryOpt != nil {
+		view.queryOpt.Hdr = normalizeOptHdr(queryOpt.Hdr)
+		view.queryOpt.Option = normalizedOpts(queryOpt.Option, nil)
+		extra = view.extraSlice(len(q.Extra))
+		copy(extra, q.Extra)
+		for i, r := range extra {
+			if r == queryOpt {
+				extra[i] = &view.queryOpt
+				break
+			}
+		}
+	}
+
+	view.msg = dns.Msg{
+		MsgHdr:   q.MsgHdr,
+		Question: view.question[:],
+		Answer:   q.Answer,
+		Ns:       q.Ns,
+		Extra:    extra,
+	}
+	view.msg.Id = 0
+	view.msg.Compress = false
+
+	packBuf := pool.GetBuf(keyPackBufSize)
+	defer pool.ReleaseBuf(packBuf)
+	queryWire, err := view.msg.PackBuffer(*packBuf)
 	if err != nil {
 		return ""
 	}
 
-	clientOptWire, err := packClientOptKey(qCtx.ClientOpt())
+	clientBuf := pool.GetBuf(keyPackBufSize)
+	defer pool.ReleaseBuf(clientBuf)
+	clientOptWire, err := packClientOptKey(qCtx.ClientOpt(), queryOpt, &view.clientOpt, *clientBuf)
 	if err != nil {
 		return ""
 	}
 
-	// Length-prefixing makes the two wire messages unambiguous. Converting a
-	// byte slice to string copies it, so the key remains valid after return.
-	buf := make([]byte, 1+4+len(queryWire)+4+len(clientOptWire))
-	buf[0] = cacheKeyVersion
-	binary.BigEndian.PutUint32(buf[1:], uint32(len(queryWire)))
+	// Length-prefixing makes the two wire messages unambiguous. The key bytes
+	// are written once and never touched again, so the returned string can
+	// share them.
+	keyBuf := make([]byte, 1+4+len(queryWire)+4+len(clientOptWire))
+	keyBuf[0] = cacheKeyVersion
+	binary.BigEndian.PutUint32(keyBuf[1:], uint32(len(queryWire)))
 	offset := 5
-	offset += copy(buf[offset:], queryWire)
-	binary.BigEndian.PutUint32(buf[offset:], uint32(len(clientOptWire)))
+	offset += copy(keyBuf[offset:], queryWire)
+	binary.BigEndian.PutUint32(keyBuf[offset:], uint32(len(clientOptWire)))
 	offset += 4
-	copy(buf[offset:], clientOptWire)
-	return string(buf)
+	copy(keyBuf[offset:], clientOptWire)
+	return utils.BytesToStringUnsafe(keyBuf)
 }
 
 // toLowerASCII lowercases only ASCII A-Z, as DNS label comparison is defined
@@ -264,15 +374,38 @@ func copyNoOpt(m *dns.Msg) *dns.Msg {
 	return m2
 }
 
+// stripVolatileOpts removes the options that cannot be reused across queries
+// or clients from opt, in place. The slice elements are not modified.
+func stripVolatileOpts(opt *dns.OPT) {
+	if opt == nil {
+		return
+	}
+	options := opt.Option[:0]
+	for _, o := range opt.Option {
+		if isVolatileClientOpt(o.Option()) {
+			continue
+		}
+		options = append(options, o)
+	}
+	opt.Option = options
+}
+
 // copyRespForCache keeps the response body separate from the context's EDNS
 // handling, but saves the upstream OPT as the final OPT record. On a cache
 // hit Context.SetResponse will move it back to UpstreamOpt, allowing wrappers
 // such as ecs_handler and forward_edns0opt to reproduce their response-side
 // EDNS processing.
+//
+// Options that belong to one client or one connection (RFC 7873 server
+// cookie, RFC 8467 padding, TCP keepalive) are stripped first: a cached entry
+// is served to every client, so replaying them would hand a client a value
+// generated for another one. The caller's upstreamOpt is not modified.
 func copyRespForCache(m *dns.Msg, upstreamOpt *dns.OPT) *dns.Msg {
 	m2 := copyNoOpt(m)
 	if upstreamOpt != nil {
-		m2.Extra = append(m2.Extra, dns.Copy(upstreamOpt))
+		keyOpt := dns.Copy(upstreamOpt).(*dns.OPT)
+		stripVolatileOpts(keyOpt)
+		m2.Extra = append(m2.Extra, keyOpt)
 	}
 	return m2
 }

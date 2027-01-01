@@ -49,7 +49,7 @@ func TestArgsLegacyMatchColoAlias(t *testing.T) {
 	}
 }
 
-func TestParseCacheDataDropsInvalidEntries(t *testing.T) {
+func TestInitFromCacheDropsInvalidAndForeignEntries(t *testing.T) {
 	data, err := parseCacheData([]byte(`{"v4":[{"first_seen":1},{"ip":"::ffff:192.0.2.1","first_seen":2}],"last_scan_time":9}`))
 	if err != nil {
 		t.Fatalf("parseCacheData: %v", err)

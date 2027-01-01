@@ -50,96 +50,118 @@ const (
 	geoSiteDomainFull       = 3
 )
 
-// LoadGeoSiteSources loads the selected GeoSite tags from every source.
-func LoadGeoSiteSources(sources []GeoSiteSource, m *domain.MixMatcher[struct{}]) error {
+// GeoSiteStats counts the rules a tag contributed to the matcher. Plain and
+// Regex rules land in the linear keyword/regexp matchers, so their counts are
+// what decides whether a tag slows down the query hot path.
+type GeoSiteStats struct {
+	Tag        string
+	Total      int
+	Plain      int
+	Regex      int
+	RootDomain int
+	Full       int
+}
+
+// LoadGeoSiteSources loads the selected GeoSite tags from every source and
+// returns per-tag rule counts.
+func LoadGeoSiteSources(sources []GeoSiteSource, m *domain.MixMatcher[struct{}]) ([]GeoSiteStats, error) {
 	// Multiple entries may point at the same GeoSite file with different tag
 	// sets. Read each path once per call instead of once per entry.
 	cache := make(map[string][]byte, len(sources))
+	var stats []GeoSiteStats
 	for i, source := range sources {
 		rawFile := strings.TrimSpace(source.File)
 		if rawFile == "" {
-			return fmt.Errorf("geosite source #%d has an empty file path", i)
+			return nil, fmt.Errorf("geosite source #%d has an empty file path", i)
 		}
 		file := filepath.Clean(rawFile)
 		if len(source.Tags) == 0 {
-			return fmt.Errorf("geosite source #%d %s has no tags", i, file)
+			return nil, fmt.Errorf("geosite source #%d %s has no tags", i, file)
 		}
 		b, ok := cache[file]
 		if !ok {
 			var err error
 			b, err = os.ReadFile(file)
 			if err != nil {
-				return fmt.Errorf("failed to load geosite source #%d %s, %w", i, file, err)
+				return nil, fmt.Errorf("failed to load geosite source #%d %s, %w", i, file, err)
 			}
 			cache[file] = b
 		}
-		if err := LoadGeoSiteData(b, source.Tags, m); err != nil {
-			return fmt.Errorf("failed to load geosite source #%d %s, %w", i, file, err)
+		sourceStats, err := LoadGeoSiteData(b, source.Tags, m)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load geosite source #%d %s, %w", i, file, err)
 		}
+		stats = append(stats, sourceStats...)
 	}
-	return nil
+	return stats, nil
 }
 
-// LoadGeoSiteFile loads the requested GeoSite tags from a GeoSite protobuf file.
-func LoadGeoSiteFile(file string, tags []string, m *domain.MixMatcher[struct{}]) error {
-	b, err := os.ReadFile(filepath.Clean(strings.TrimSpace(file)))
-	if err != nil {
-		return err
-	}
-	return LoadGeoSiteData(b, tags, m)
-}
-
-// LoadGeoSiteData loads the requested GeoSite tags from GeoSite protobuf data.
+// LoadGeoSiteData loads the requested GeoSite tags from GeoSite protobuf data
+// and returns per-tag rule counts.
 // Domains from tags processed before a later error may already have been added
 // to m; callers that need all-or-nothing behavior should use a fresh matcher.
-func LoadGeoSiteData(b []byte, tags []string, m *domain.MixMatcher[struct{}]) error {
+func LoadGeoSiteData(b []byte, tags []string, m *domain.MixMatcher[struct{}]) ([]GeoSiteStats, error) {
 	if len(tags) == 0 {
-		return fmt.Errorf("no geosite tags requested")
+		return nil, fmt.Errorf("no geosite tags requested")
 	}
 	wanted := make(map[string]struct{}, len(tags))
 	for _, tag := range tags {
 		tag = strings.ToLower(strings.TrimSpace(tag))
 		if tag == "" {
-			return fmt.Errorf("empty geosite tag")
+			return nil, fmt.Errorf("empty geosite tag")
 		}
 		wanted[tag] = struct{}{}
 	}
 
 	found := make(map[string]struct{}, len(wanted))
+	var stats []GeoSiteStats
 	for len(b) > 0 {
 		number, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return fmt.Errorf("invalid geosite data: %v", protowire.ParseError(n))
+			return nil, fmt.Errorf("invalid geosite data: %v", protowire.ParseError(n))
 		}
 		b = b[n:]
 		if number == geoSiteListGeoSiteField && typ == protowire.BytesType {
 			geoSite, n := protowire.ConsumeBytes(b)
 			if n < 0 {
-				return fmt.Errorf("invalid geosite entry: %v", protowire.ParseError(n))
+				return nil, fmt.Errorf("invalid geosite entry: %v", protowire.ParseError(n))
 			}
 			b = b[n:]
 			tag, rawDomains, err := parseGeoSite(geoSite)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if _, ok := wanted[tag]; ok {
 				found[tag] = struct{}{}
+				tagStats := GeoSiteStats{Tag: tag}
 				for _, raw := range rawDomains {
 					d, err := parseGeoSiteDomain(raw)
 					if err != nil {
-						return fmt.Errorf("tag %q: %w", tag, err)
+						return nil, fmt.Errorf("tag %q: %w", tag, err)
 					}
 					if err := addGeoSiteDomain(m, d); err != nil {
-						return fmt.Errorf("tag %q: %w", tag, err)
+						return nil, fmt.Errorf("tag %q: %w", tag, err)
+					}
+					tagStats.Total++
+					switch d.typ {
+					case geoSiteDomainPlain:
+						tagStats.Plain++
+					case geoSiteDomainRegex:
+						tagStats.Regex++
+					case geoSiteDomainRootDomain:
+						tagStats.RootDomain++
+					case geoSiteDomainFull:
+						tagStats.Full++
 					}
 				}
+				stats = append(stats, tagStats)
 			}
 			continue
 		}
 
 		n = protowire.ConsumeFieldValue(number, typ, b)
 		if n < 0 {
-			return fmt.Errorf("invalid geosite data: %v", protowire.ParseError(n))
+			return nil, fmt.Errorf("invalid geosite data: %v", protowire.ParseError(n))
 		}
 		b = b[n:]
 	}
@@ -152,9 +174,9 @@ func LoadGeoSiteData(b []byte, tags []string, m *domain.MixMatcher[struct{}]) er
 	}
 	slices.Sort(missing)
 	if len(missing) > 0 {
-		return fmt.Errorf("geosite tags not found: %s", strings.Join(missing, ", "))
+		return nil, fmt.Errorf("geosite tags not found: %s", strings.Join(missing, ", "))
 	}
-	return nil
+	return stats, nil
 }
 
 type geoSiteDomain struct {

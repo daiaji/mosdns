@@ -73,7 +73,7 @@ func TestHTTPProberUsesConfiguredPort(t *testing.T) {
 		}
 	}()
 
-	client := NewBoundHTTPClient(netip.MustParseAddr("127.0.0.1"), port, time.Second)
+	client := NewBoundHTTPClientWithTLS(netip.MustParseAddr("127.0.0.1"), port, time.Second, false)
 	defer client.CloseIdleConnections()
 	transport := client.Transport.(*http.Transport)
 	if !transport.ForceAttemptHTTP2 {
@@ -209,15 +209,19 @@ func TestParseIPsWithLimitFuncStopsEarly(t *testing.T) {
 	}
 }
 
-func TestParseIPsWithLimitShufflesLines(t *testing.T) {
+func TestParseIPsWithLimitFuncShufflesLines(t *testing.T) {
 	var b strings.Builder
 	for i := range 16 {
 		b.WriteString(netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}).String())
 		b.WriteByte('\n')
 	}
-	ips, err := parseIPsWithLimit(strings.NewReader(b.String()), 1, rand.New(rand.NewPCG(1, 0)))
+	var ips []netip.Addr
+	err := parseIPsWithLimitFunc(strings.NewReader(b.String()), 1, rand.New(rand.NewPCG(1, 0)), func(ip netip.Addr) bool {
+		ips = append(ips, ip)
+		return true
+	})
 	if err != nil {
-		t.Fatalf("parseIPsWithLimit() error = %v", err)
+		t.Fatalf("parseIPsWithLimitFunc() error = %v", err)
 	}
 	if len(ips) != 16 {
 		t.Fatalf("parsed %d IPs, want 16", len(ips))
@@ -235,11 +239,12 @@ func TestParseIPsWithLimitShufflesLines(t *testing.T) {
 	}
 }
 
-func TestParseIPsWithLimitReturnsScannerError(t *testing.T) {
+func TestParseIPsWithLimitFuncReturnsScannerError(t *testing.T) {
 	wantErr := errors.New("read failed")
 	r := &errAfterDataReader{data: []byte("192.0.2.0/24\n"), err: wantErr}
-	if _, err := ParseIPsWithLimit(r, 1); !errors.Is(err, wantErr) {
-		t.Fatalf("ParseIPsWithLimit error = %v, want %v", err, wantErr)
+	err := ParseIPsWithLimitFunc(r, 1, func(netip.Addr) bool { return true })
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("ParseIPsWithLimitFunc error = %v, want %v", err, wantErr)
 	}
 }
 
@@ -384,7 +389,7 @@ func TestHTTPProberChecksStatusInPrecisionPhase(t *testing.T) {
 }
 
 func TestBoundHTTPClientTLSVerifyDefault(t *testing.T) {
-	client := NewBoundHTTPClient(netip.MustParseAddr("127.0.0.1"), 443, time.Second)
+	client := NewBoundHTTPClientWithTLS(netip.MustParseAddr("127.0.0.1"), 443, time.Second, false)
 	tr := client.Transport.(*http.Transport)
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.InsecureSkipVerify {
 		t.Fatal("default bound HTTP client must verify TLS certificates")

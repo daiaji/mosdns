@@ -35,6 +35,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const testQueryID = 0x1234
@@ -546,6 +547,50 @@ func TestExchangeContextRejectsShortQuery(t *testing.T) {
 	u := newTestUpstream(t, "https://doh.example/dns-query", http.DefaultTransport, MethodPost)
 	if _, err := u.ExchangeContext(context.Background(), []byte{1, 2}); err == nil {
 		t.Fatal("short query was accepted")
+	}
+}
+
+// DoH endpoints are often configured with credentials in the query string, so
+// the switch log must not echo the endpoint as configured.
+func TestAutoMethodSwitchLogOmitsEndpointQuery(t *testing.T) {
+	srv := &testDoHServer{allow: "post", failStatus: http.StatusForbidden}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	core, logs := observer.New(zap.InfoLevel)
+	u, err := NewUpstream(ts.URL+"/dns-query?token=secret-token", http.DefaultTransport, zap.New(core), MethodAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertValidResponse(t, exchangeQuery(t, u))
+
+	entries := logs.FilterMessage("doh method switched").All()
+	if len(entries) != 1 {
+		t.Fatalf("got %d switch logs, want 1", len(entries))
+	}
+	logged, ok := entries[0].ContextMap()["url"].(string)
+	if !ok || logged == "" {
+		t.Fatalf("switch log has no url field: %v", entries[0].ContextMap())
+	}
+	if strings.Contains(logged, "secret-token") || strings.Contains(logged, "?") {
+		t.Fatalf("switch log leaked the endpoint query: %q", logged)
+	}
+	if !strings.HasSuffix(logged, "/dns-query") {
+		t.Fatalf("switch log url = %q, want the endpoint path", logged)
+	}
+}
+
+func TestLogURLOmitsQueryAndPassword(t *testing.T) {
+	u, err := NewUpstream("https://user:pass@doh.example:8443/dns-query?token=abc#frag", http.DefaultTransport, nil, MethodGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := u.logURL()
+	if strings.Contains(got, "abc") || strings.Contains(got, "pass") || strings.Contains(got, "?") || strings.Contains(got, "#") {
+		t.Fatalf("logURL() = %q, want no query, fragment or password", got)
+	}
+	if got != "https://user:xxxxx@doh.example:8443/dns-query" {
+		t.Fatalf("logURL() = %q", got)
 	}
 }
 

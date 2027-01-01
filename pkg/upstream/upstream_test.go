@@ -248,6 +248,72 @@ func TestDoTIdleTimeout(t *testing.T) {
 	}
 }
 
+// udp 上游只在应答被截断时回退到 TCP。回退用的连接同样要遵守 idle_timeout。
+func TestUDPFallbackTCPIdleTimeout(t *testing.T) {
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := udpConn.LocalAddr().(*net.UDPAddr).Port
+	truncatingServer := dns.Server{
+		PacketConn: udpConn,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			r := new(dns.Msg)
+			r.SetReply(q)
+			r.Truncated = true
+			_ = w.WriteMsg(r)
+		}),
+	}
+	go truncatingServer.ActivateAndServe()
+	defer func() { _ = truncatingServer.Shutdown() }()
+
+	tcpListener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
+	if err != nil {
+		t.Fatalf("tcp listener on the udp port: %v", err)
+	}
+	tracked := &trackingListener{Listener: tcpListener}
+	tcpServer := dns.Server{
+		Net:           "tcp",
+		Listener:      tracked,
+		Handler:       &vServer{},
+		MaxTCPQueries: -1,
+	}
+	go tcpServer.ActivateAndServe()
+	defer func() { _ = tcpServer.Shutdown() }()
+
+	u, err := NewUpstream(
+		"udp://"+net.JoinHostPort("127.0.0.1", fmt.Sprint(port)),
+		Opt{IdleTimeout: 100 * time.Millisecond},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = u.Close() }()
+
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	queryPayload, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := u.ExchangeContext(ctx, queryPayload); err != nil {
+		t.Fatal(err)
+	}
+	if active := tracked.active.Load(); active != 1 {
+		t.Fatalf("expected one TCP fallback connection, got %d", active)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for tracked.active.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active := tracked.active.Load(); active != 0 {
+		t.Fatalf("expected idle TCP fallback connection to close, %d still active", active)
+	}
+}
+
 func testUpstream(u Upstream) error {
 	wg := sync.WaitGroup{}
 	errs := make([]error, 0)

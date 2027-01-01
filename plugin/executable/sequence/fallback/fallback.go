@@ -179,7 +179,11 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 			if winner == nil { // One of goroutines finished but failed.
 				continue
 			}
-			winner.CopyTo(qCtx)
+			// 只回灌响应侧。分支里插件对 Q() 的改写（例如 ecs_handler 插入的
+			// ECS）不能留到 fallback 之后，否则外层后续的插件会看到一份被
+			// 改过的查询。分支上下文发出结果后不再使用，直接移交所有权，
+			// 省掉一次 DNS 报文深拷贝。
+			winner.MoveResponseTo(qCtx)
 			return nil
 		}
 	}

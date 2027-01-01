@@ -193,6 +193,42 @@ func (ctx *Context) CopyTo(d *Context) *Context {
 	return d
 }
 
+// CopyResponseTo copies the response side of this Context into d: the
+// response, its OPTs, and the values and marks stored in the context. d's
+// query, client OPT, id and start time are left untouched, so a branch that
+// rewrote Q() (for example ecs_handler adding an ECS option) does not leak
+// those changes into the caller. A nil response or OPT is written as nil too,
+// so d never keeps a stale response from before the call. Use CopyTo for a
+// full copy.
+func (ctx *Context) CopyResponseTo(d *Context) {
+	if ctx.resp != nil {
+		d.resp = ctx.resp.Copy()
+	} else {
+		d.resp = nil
+	}
+	if ctx.respOpt != nil {
+		d.respOpt = dns.Copy(ctx.respOpt).(*dns.OPT)
+	} else {
+		d.respOpt = nil
+	}
+	d.upstreamOpt = ctx.upstreamOpt
+
+	d.kv = copyMap(ctx.kv)
+	d.marks = copyMap(ctx.marks)
+}
+
+// MoveResponseTo hands the response side of this Context to d without
+// copying: response, OPTs, values and marks are transferred as-is. Use it only
+// when ctx is discarded right away, such as a finished branch whose result
+// becomes the caller's result. Use CopyResponseTo when ctx stays alive.
+func (ctx *Context) MoveResponseTo(d *Context) {
+	d.resp = ctx.resp
+	d.respOpt = ctx.respOpt
+	d.upstreamOpt = ctx.upstreamOpt
+	d.kv = ctx.kv
+	d.marks = ctx.marks
+}
+
 // StoreValue stores any v in to this Context
 // k MUST from RegKey.
 func (ctx *Context) StoreValue(k uint32, v any) {

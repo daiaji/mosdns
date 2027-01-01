@@ -25,10 +25,15 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
+	"go.uber.org/zap"
 	"os"
 )
 
 const PluginType = "domain_set"
+
+// geoSiteLinearRuleWarnThreshold 是单个 tag 里 keyword+regexp 规则数的告警门槛。
+// 这两类规则在每个查询上逐条线性扫描（pkg/matcher/domain/matcher.go）。
+const geoSiteLinearRuleWarnThreshold = 200
 
 func init() {
 	coremain.RegNewPluginFunc(PluginType, Init, func() any { return new(Args) })
@@ -80,8 +85,27 @@ func NewDomainSet(bp *coremain.BP, args *Args) (*DomainSet, error) {
 	if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
 		return nil, err
 	}
-	if err := LoadGeoSiteSources(args.GeoSite, m); err != nil {
+	geoSiteStats, err := LoadGeoSiteSources(args.GeoSite, m)
+	if err != nil {
 		return nil, err
+	}
+	if bp != nil {
+		for _, s := range geoSiteStats {
+			logger := bp.L()
+			logger.Info("geosite tag loaded",
+				zap.String("tag", s.Tag),
+				zap.Int("total", s.Total),
+				zap.Int("keyword", s.Plain),
+				zap.Int("regexp", s.Regex),
+				zap.Int("domain", s.RootDomain),
+				zap.Int("full", s.Full))
+			if s.Plain+s.Regex >= geoSiteLinearRuleWarnThreshold {
+				logger.Warn("geosite tag has many linear-match rules; every query scans them",
+					zap.String("tag", s.Tag),
+					zap.Int("keyword", s.Plain),
+					zap.Int("regexp", s.Regex))
+			}
+		}
 	}
 	if m.Len() > 0 {
 		ds.mg = append(ds.mg, m)

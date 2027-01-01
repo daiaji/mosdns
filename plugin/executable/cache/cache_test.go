@@ -276,6 +276,88 @@ func TestCachedResponseRestoresUpstreamOPT(t *testing.T) {
 	}
 }
 
+// A cached entry is served to every client: options that belong to one client
+// or one connection must not come back from it.
+func TestCachedResponseDropsPerClientEDNSOptions(t *testing.T) {
+	backend := NewCache(&Args{Size: 16}, Opts{}).backend
+	resp := new(dns.Msg)
+	resp.SetQuestion("example.com.", dns.TypeA)
+	resp.Answer = append(resp.Answer, &dns.A{
+		Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.ParseIP("192.0.2.1").To4(),
+	})
+	ecs := &dns.EDNS0_SUBNET{
+		Code:          dns.EDNS0SUBNET,
+		Family:        1,
+		SourceNetmask: 24,
+		Address:       net.ParseIP("192.0.2.1").To4(),
+	}
+	upstreamOpt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+	upstreamOpt.Option = append(upstreamOpt.Option,
+		&dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0102030405060708"},
+		ecs,
+		&dns.EDNS0_PADDING{Padding: []byte{1, 2, 3, 4}},
+	)
+
+	if !saveRespToCache("test", resp, upstreamOpt, backend, 0) {
+		t.Fatal("response was not cached")
+	}
+	got, lazy := getRespFromCache("test", backend, false, 0)
+	if lazy || got == nil {
+		t.Fatal("cached response was not returned")
+	}
+	gotOpt := got.IsEdns0()
+	if gotOpt == nil {
+		t.Fatal("cached upstream OPT was not restored")
+	}
+	if len(gotOpt.Option) != 1 || gotOpt.Option[0].Option() != dns.EDNS0SUBNET {
+		t.Fatalf("cached OPT options = %#v, want only the ECS option", gotOpt.Option)
+	}
+	if !reflect.DeepEqual(gotOpt.Option[0], ecs) {
+		t.Fatalf("cached ECS = %#v, want %#v", gotOpt.Option[0], ecs)
+	}
+	if len(upstreamOpt.Option) != 3 {
+		t.Fatalf("saved upstreamOpt was mutated: %#v", upstreamOpt.Option)
+	}
+}
+
+// ecs_handler with send: true writes the effective ECS into Q() and never
+// forwards the client's own one. Clients that send a different ECS of their
+// own must still share the cache entry of their effective query.
+func TestGetMsgKeyIgnoresClientOptAlreadyInQueryOpt(t *testing.T) {
+	newContext := func(clientIP, effectiveIP string) *query_context.Context {
+		q := new(dns.Msg)
+		q.SetQuestion("example.com.", dns.TypeA)
+		q.SetEdns0(1232, false)
+		q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_SUBNET{
+			Code:          dns.EDNS0SUBNET,
+			Family:        1,
+			SourceNetmask: 24,
+			Address:       net.ParseIP(clientIP).To4(),
+		})
+		ctx := query_context.NewContext(q)
+		ctx.QOpt().Option = append(ctx.QOpt().Option, &dns.EDNS0_SUBNET{
+			Code:          dns.EDNS0SUBNET,
+			Family:        1,
+			SourceNetmask: 24,
+			Address:       net.ParseIP(effectiveIP).To4(),
+		})
+		return ctx
+	}
+
+	a := getMsgKey(newContext("192.0.2.1", "198.51.100.1"))
+	b := getMsgKey(newContext("203.0.113.1", "198.51.100.1"))
+	if a == "" || b == "" {
+		t.Fatalf("queries must be cacheable, got %q and %q", a, b)
+	}
+	if a != b {
+		t.Fatal("a client ECS already represented by the effective query must not split cache entries")
+	}
+	if c := getMsgKey(newContext("192.0.2.1", "198.51.101.1")); c == a {
+		t.Fatal("a different effective ECS must not share a cache entry")
+	}
+}
+
 func TestCacheHitRestoresCurrentQuestionCase(t *testing.T) {
 	c := NewCache(&Args{Size: 16}, Opts{})
 	defer c.Close()

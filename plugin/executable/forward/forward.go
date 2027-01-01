@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
@@ -321,11 +322,20 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		return nil, errors.New("no upstream to exchange")
 	}
 
-	queryPayload, err := pool.PackBuffer(qCtx.Q())
+	q := qCtx.Q()
+	queryPayload, err := pool.PackBuffer(q)
 	if err != nil {
 		return nil, err
 	}
 	defer pool.ReleaseBuf(queryPayload)
+
+	question := qCtx.QQuestion()
+	// Use the wire name so rewritten queries with escaped labels compare correctly.
+	question.Name, _, err = dns.UnpackDomainName(*queryPayload, dnsutils.DnsHeaderLen)
+	if err != nil {
+		return nil, err
+	}
+	opcode, queryID, uqid := q.Opcode, q.Id, qCtx.Id()
 
 	concurrent := f.args.Concurrent
 	if concurrent <= 0 {
@@ -348,7 +358,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	for i := 0; i < concurrent; i++ {
 		u := us[(r+i)%len(us)]
 		qc := copyPayload(queryPayload)
-		go func(uqid uint32, question dns.Question) {
+		go func() {
 			defer pool.ReleaseBuf(qc)
 			// Give each upstream a fixed timeout to finish the query.
 			upstreamCtx, cancel := context.WithTimeout(context.Background(), queryTimeout)
@@ -356,7 +366,16 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 
 			var r *dns.Msg
 			respPayload, err := u.ExchangeContext(upstreamCtx, *qc)
+			if err == nil {
+				r = new(dns.Msg)
+				err = r.Unpack(*respPayload)
+				pool.ReleaseBuf(respPayload)
+				if err == nil {
+					err = validateResponse(r, queryID, opcode, question)
+				}
+			}
 			if err != nil {
+				r = nil
 				f.logger.Warn(
 					"upstream error",
 					zap.Uint32("uqid", uqid),
@@ -366,19 +385,12 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 					zap.String("upstream", u.name()),
 					zap.Error(err),
 				)
-			} else {
-				r = new(dns.Msg)
-				err = r.Unpack(*respPayload)
-				pool.ReleaseBuf(respPayload)
-				if err != nil {
-					r = nil
-				}
 			}
 			select {
 			case resChan <- res{r: r, err: err}:
 			case <-done:
 			}
-		}(qCtx.Id(), qCtx.QQuestion())
+		}()
 	}
 
 	for i := 0; i < concurrent; i++ {
@@ -399,6 +411,30 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 		}
 	}
 	return nil, errors.New("all upstream servers failed")
+}
+
+func validateResponse(r *dns.Msg, id uint16, opcode int, question dns.Question) error {
+	switch {
+	case !r.Response:
+		return errors.New("invalid upstream response: QR bit is not set")
+	case r.Id != id:
+		return errors.New("invalid upstream response: transaction ID mismatch")
+	case r.Opcode != opcode:
+		return errors.New("invalid upstream response: opcode mismatch")
+	case len(r.Question) != 1:
+		return errors.New("invalid upstream response: expected one question")
+	}
+
+	got := r.Question[0]
+	switch {
+	case dns.CanonicalName(got.Name) != dns.CanonicalName(question.Name):
+		return errors.New("invalid upstream response: question name mismatch")
+	case got.Qtype != question.Qtype:
+		return errors.New("invalid upstream response: question type mismatch")
+	case got.Qclass != question.Qclass:
+		return errors.New("invalid upstream response: question class mismatch")
+	}
+	return nil
 }
 
 func quickSetup(bq sequence.BQ, s string) (any, error) {

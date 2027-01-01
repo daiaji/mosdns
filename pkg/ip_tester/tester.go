@@ -33,6 +33,21 @@ import (
 // 避免 min_speed 过滤掉大量候选时长时间占用后台任务。
 const downloadAttemptFactor = 3
 
+// defaultDownloadCount 用于 DownloadCount 未配置（<=0）时，避免 Run 立即返回空结果。
+const defaultDownloadCount = 10
+
+// SpeedVerdict 是 CheckSpeed 对单个 IP 下载测速结果的分类，与 Run 的过滤规则一致。
+type SpeedVerdict int
+
+const (
+	// SpeedOK 表示地区和速度都通过过滤。
+	SpeedOK SpeedVerdict = iota
+	// SpeedBelowMin 表示下载速度低于 MinSpeed。
+	SpeedBelowMin
+	// SpeedLocationMismatch 表示地区不在 MatchLocation 允许列表内。
+	SpeedLocationMismatch
+)
+
 type Tester struct {
 	opt    Options
 	prober Prober
@@ -127,14 +142,37 @@ func (t *Tester) TestDownloadSpeed(ctx context.Context, ip netip.Addr) (float64,
 	return DownloadSpeedTest(ctx, client, t.opt.TestURL, t.opt.DownloadTime, t.parser)
 }
 
+// CheckSpeed 对单个 IP 做一次下载测速，并按 Run 的同一套规则（地区、MinSpeed）
+// 给出分类。端口回退、超时和地区解析都走 t.downloadSpeed，调用方无需自己拼
+// HTTP client，也不会绕过测试注入点。
+func (t *Tester) CheckSpeed(ctx context.Context, ip netip.Addr) (IPResult, SpeedVerdict, error) {
+	speed, loc, err := t.downloadSpeed(ctx, ip)
+	if err != nil {
+		return IPResult{IP: ip}, SpeedBelowMin, err
+	}
+	res := IPResult{IP: ip, DownloadSpeed: speed, Location: loc}
+	if len(t.opt.MatchLocation) > 0 && !CheckLocationMatch(loc, t.opt.MatchLocation) {
+		return res, SpeedLocationMismatch, nil
+	}
+	if speed < t.opt.MinSpeed*1024*1024 {
+		return res, SpeedBelowMin, nil
+	}
+	return res, SpeedOK, nil
+}
+
 func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 	pingResults := t.PingAll(ctx, ipList)
 	if ctx.Err() != nil {
 		return nil
 	}
 
+	downloadCount := t.opt.DownloadCount
+	if downloadCount < 1 {
+		downloadCount = defaultDownloadCount
+	}
+
 	if t.opt.Logger != nil {
-		t.opt.Logger.Info("Ping 统计", zap.Int("发包总数", len(ipList)), zap.Int("存活数量", len(pingResults)))
+		t.opt.Logger.Info("ping finished", zap.Int("probed", len(ipList)), zap.Int("alive", len(pingResults)))
 	}
 
 	var candidates []IPResult
@@ -161,11 +199,11 @@ func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 	}
 
 	if t.opt.Logger != nil {
-		t.opt.Logger.Info("Ping 过滤结果",
-			zap.Int("保留", len(candidates)),
-			zap.Int("丢弃_延迟", droppedByLatency),
-			zap.Int("丢弃_丢包", droppedByLoss),
-			zap.Int("丢弃_地区", droppedByLoc))
+		t.opt.Logger.Info("ping filter result",
+			zap.Int("kept", len(candidates)),
+			zap.Int("dropped_latency", droppedByLatency),
+			zap.Int("dropped_loss", droppedByLoss),
+			zap.Int("dropped_location", droppedByLoc))
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
@@ -176,10 +214,7 @@ func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 	})
 
 	if t.opt.DisableDownload {
-		limit := t.opt.DownloadCount
-		if limit <= 0 {
-			limit = 10
-		}
+		limit := downloadCount
 		if len(candidates) < limit {
 			limit = len(candidates)
 		}
@@ -188,7 +223,7 @@ func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 
 	// 3. 串行下载
 	// 下载测速很慢，必须限制尝试次数：否则 min_speed 过滤掉大量候选时会跑上数小时。
-	maxAttempts := t.opt.DownloadCount * downloadAttemptFactor
+	maxAttempts := downloadCount * downloadAttemptFactor
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
@@ -198,15 +233,15 @@ func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 		if ctx.Err() != nil {
 			break
 		}
-		if len(finalResults) >= t.opt.DownloadCount {
+		if len(finalResults) >= downloadCount {
 			break
 		}
 		if attempts >= maxAttempts {
 			if t.opt.Logger != nil {
-				t.opt.Logger.Warn("下载测速达到尝试上限，提前结束",
-					zap.Int("尝试次数", attempts),
-					zap.Int("上限", maxAttempts),
-					zap.Int("剩余候选", len(candidates)-attempts))
+				t.opt.Logger.Warn("download test attempt cap reached, stopping early",
+					zap.Int("attempts", attempts),
+					zap.Int("max_attempts", maxAttempts),
+					zap.Int("remaining_candidates", len(candidates)-attempts))
 			}
 			break
 		}
@@ -216,7 +251,7 @@ func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 		if err != nil {
 			// 记录下载失败原因
 			if t.opt.Logger != nil {
-				t.opt.Logger.Debug("下载测速失败", zap.String("ip", res.IP.String()), zap.Error(err))
+				t.opt.Logger.Debug("download speed test failed", zap.String("ip", res.IP.String()), zap.Error(err))
 			}
 			continue
 		}
@@ -230,7 +265,7 @@ func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 		if len(t.opt.MatchLocation) > 0 {
 			if !CheckLocationMatch(res.Location, t.opt.MatchLocation) {
 				if t.opt.Logger != nil {
-					t.opt.Logger.Debug("下载后地区不匹配被过滤", zap.String("ip", res.IP.String()), zap.String("loc", res.Location))
+					t.opt.Logger.Debug("filtered: location mismatch after download test", zap.String("ip", res.IP.String()), zap.String("loc", res.Location))
 				}
 				continue
 			}
@@ -238,7 +273,7 @@ func (t *Tester) Run(ctx context.Context, ipList []netip.Addr) []IPResult {
 
 		if res.DownloadSpeed < t.opt.MinSpeed*1024*1024 {
 			if t.opt.Logger != nil {
-				t.opt.Logger.Debug("速度不足被过滤", zap.String("ip", res.IP.String()), zap.Float64("速度MiB/s", res.DownloadSpeed/1024/1024))
+				t.opt.Logger.Debug("filtered: download speed below min_speed", zap.String("ip", res.IP.String()), zap.Float64("speed_mib_s", res.DownloadSpeed/1024/1024))
 			}
 			continue
 		}

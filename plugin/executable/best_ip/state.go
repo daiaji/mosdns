@@ -132,7 +132,7 @@ func (s *IPFamilyState) ReplaceAll(newResults []ip_tester.IPResult, now int64) (
 		}
 
 		uptime := time.Since(time.Unix(firstSeen, 0))
-		logInfo := fmt.Sprintf("%s (%dms, %.2fMiB/s, 已存活:%s)",
+		logInfo := fmt.Sprintf("%s (%dms, %.2fMiB/s, alive:%s)",
 			ip.String(),
 			res.Latency.Milliseconds(),
 			res.DownloadSpeed/1024/1024,
@@ -143,20 +143,23 @@ func (s *IPFamilyState) ReplaceAll(newResults []ip_tester.IPResult, now int64) (
 		}
 	}
 
+	// 新结果为空时旧池原样保留，本轮没有淘汰任何 IP。
+	if len(newIPs) == 0 {
+		return newLogs, nil
+	}
+
 	for ip, fs := range s.History {
 		if _, exists := newHistory[ip]; !exists {
 			if d := time.Since(time.Unix(fs, 0)); d > time.Hour {
-				deadLogs = append(deadLogs, fmt.Sprintf("%s (享年: %s)", ip.String(), formatDuration(d)))
+				deadLogs = append(deadLogs, fmt.Sprintf("%s (lived: %s)", ip.String(), formatDuration(d)))
 			}
 		}
 	}
 
-	if len(newIPs) > 0 {
-		s.IPs = newIPs
-		s.History = newHistory
-		s.FastMap = newFastMap
-		s.InitialCount = len(newIPs)
-	}
+	s.IPs = newIPs
+	s.History = newHistory
+	s.FastMap = newFastMap
+	s.InitialCount = len(newIPs)
 
 	return newLogs, deadLogs
 }
@@ -219,6 +222,21 @@ func (s *IPFamilyState) GetIPs() []netip.Addr {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return append([]netip.Addr(nil), s.IPs...)
+}
+
+// TopIPs returns a copy of the first n addresses in rank order. n <= 0 or an
+// empty state returns nil. Callers that answer a query only need the first
+// few addresses, so they should not copy the whole pool.
+func (s *IPFamilyState) TopIPs(n int) []netip.Addr {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if n <= 0 || len(s.IPs) == 0 {
+		return nil
+	}
+	if n > len(s.IPs) {
+		n = len(s.IPs)
+	}
+	return append([]netip.Addr(nil), s.IPs[:n]...)
 }
 
 func (s *IPFamilyState) Has(ip netip.Addr) bool {

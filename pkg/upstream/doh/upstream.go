@@ -235,7 +235,7 @@ func (u *Upstream) exchange(ctx context.Context, wire []byte) (*[]byte, error) {
 					u.logger.Info("doh method switched",
 						zap.Stringer("from", stored),
 						zap.Stringer("to", m),
-						zap.Stringer("url", u.urlTemplate),
+						zap.String("url", u.logURL()),
 					)
 				}
 			}
@@ -286,6 +286,18 @@ func (u *Upstream) do(ctx context.Context, m Method, wire []byte) (*[]byte, erro
 	payload := pool.GetBuf(bb.Len())
 	copy(*payload, bb.Bytes())
 	return payload, nil
+}
+
+// logURL returns the endpoint for logging without the parts that commonly
+// carry credentials: the query string (DoH endpoints are often configured with
+// a ?token=... suffix) and any userinfo password. The fragment is dropped as
+// well since it is never sent to the server.
+func (u *Upstream) logURL() string {
+	u2 := *u.urlTemplate
+	u2.RawQuery = ""
+	u2.ForceQuery = false
+	u2.Fragment = ""
+	return u2.Redacted()
 }
 
 func (u *Upstream) newRequest(ctx context.Context, m Method, wire []byte) (*http.Request, error) {

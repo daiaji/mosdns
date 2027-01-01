@@ -20,6 +20,7 @@
 package domain_set
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,8 +45,16 @@ func TestLoadGeoSiteData(t *testing.T) {
 	)
 
 	m := domain.NewDomainMixMatcher()
-	if err := LoadGeoSiteData(data, []string{"cn"}, m); err != nil {
+	stats, err := LoadGeoSiteData(data, []string{"cn"}, m)
+	if err != nil {
 		t.Fatalf("LoadGeoSiteData() error = %v", err)
+	}
+	if len(stats) != 1 {
+		t.Fatalf("got %d stats, want 1", len(stats))
+	}
+	wantStats := GeoSiteStats{Tag: "cn", Total: 5, Plain: 1, Regex: 2, RootDomain: 1, Full: 1}
+	if stats[0] != wantStats {
+		t.Fatalf("stats = %+v, want %+v", stats[0], wantStats)
 	}
 
 	for _, name := range []string{"example.cn", "sub.example.cn", "only.example.cn", "keyword-domain.test", "regex.example.cn", "alpha.example.org", "beta.example.org"} {
@@ -63,7 +72,7 @@ func TestLoadGeoSiteData(t *testing.T) {
 func TestLoadGeoSiteDataErrors(t *testing.T) {
 	t.Run("missing tag", func(t *testing.T) {
 		m := domain.NewDomainMixMatcher()
-		err := LoadGeoSiteData(makeGeoSiteList(geoSiteFixture{tag: "cn"}), []string{"us"}, m)
+		_, err := LoadGeoSiteData(makeGeoSiteList(geoSiteFixture{tag: "cn"}), []string{"us"}, m)
 		if err == nil || err.Error() != "geosite tags not found: us" {
 			t.Fatalf("LoadGeoSiteData() error = %v, want missing-tag error", err)
 		}
@@ -71,32 +80,21 @@ func TestLoadGeoSiteDataErrors(t *testing.T) {
 
 	t.Run("invalid data", func(t *testing.T) {
 		m := domain.NewDomainMixMatcher()
-		if err := LoadGeoSiteData([]byte{0x0a, 0x80}, []string{"cn"}, m); err == nil {
+		if _, err := LoadGeoSiteData([]byte{0x0a, 0x80}, []string{"cn"}, m); err == nil {
 			t.Fatal("LoadGeoSiteData() error = nil, want error")
 		}
 	})
 
 	t.Run("empty tags", func(t *testing.T) {
 		m := domain.NewDomainMixMatcher()
-		if err := LoadGeoSiteData(makeGeoSiteList(geoSiteFixture{tag: "cn"}), nil, m); err == nil {
+		if _, err := LoadGeoSiteData(makeGeoSiteList(geoSiteFixture{tag: "cn"}), nil, m); err == nil {
 			t.Fatal("LoadGeoSiteData() with nil tags error = nil, want error")
-		}
-	})
-
-	t.Run("empty tags file", func(t *testing.T) {
-		file := filepath.Join(t.TempDir(), "dlc.dat")
-		if err := os.WriteFile(file, makeGeoSiteList(geoSiteFixture{tag: "cn"}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		m := domain.NewDomainMixMatcher()
-		if err := LoadGeoSiteFile(file, nil, m); err == nil {
-			t.Fatal("LoadGeoSiteFile() with nil tags error = nil, want error")
 		}
 	})
 
 	t.Run("unsupported domain type", func(t *testing.T) {
 		m := domain.NewDomainMixMatcher()
-		err := LoadGeoSiteData(makeGeoSiteList(geoSiteFixture{tag: "cn", domains: []geoSiteDomain{{typ: 99, value: "example.cn"}}}), []string{"cn"}, m)
+		_, err := LoadGeoSiteData(makeGeoSiteList(geoSiteFixture{tag: "cn", domains: []geoSiteDomain{{typ: 99, value: "example.cn"}}}), []string{"cn"}, m)
 		if err == nil {
 			t.Fatal("LoadGeoSiteData() error = nil, want error")
 		}
@@ -124,7 +122,7 @@ func TestLoadGeoSiteDataIgnoresAttributeField(t *testing.T) {
 	data = protowire.AppendBytes(data, entry)
 
 	m := domain.NewDomainMixMatcher()
-	if err := LoadGeoSiteData(data, []string{"cn"}, m); err != nil {
+	if _, err := LoadGeoSiteData(data, []string{"cn"}, m); err != nil {
 		t.Fatalf("LoadGeoSiteData() error = %v", err)
 	}
 	if _, ok := m.Match("sub.attr.example.cn"); !ok {
@@ -134,10 +132,10 @@ func TestLoadGeoSiteDataIgnoresAttributeField(t *testing.T) {
 
 func TestLoadGeoSiteSourcesErrors(t *testing.T) {
 	m := domain.NewDomainMixMatcher()
-	if err := LoadGeoSiteSources([]GeoSiteSource{{File: "", Tags: []string{"cn"}}}, m); err == nil {
+	if _, err := LoadGeoSiteSources([]GeoSiteSource{{File: "", Tags: []string{"cn"}}}, m); err == nil {
 		t.Fatal("LoadGeoSiteSources() accepted an empty file path")
 	}
-	if err := LoadGeoSiteSources([]GeoSiteSource{{File: "dlc.dat", Tags: nil}}, m); err == nil {
+	if _, err := LoadGeoSiteSources([]GeoSiteSource{{File: "dlc.dat", Tags: nil}}, m); err == nil {
 		t.Fatal("LoadGeoSiteSources() accepted empty tags")
 	}
 }
@@ -153,7 +151,7 @@ func TestLoadGeoSiteSourcesTrimsAndCleansPath(t *testing.T) {
 	}
 	messy := "  " + dir + string(os.PathSeparator) + "." + string(os.PathSeparator) + "dlc.dat  "
 	m := domain.NewDomainMixMatcher()
-	if err := LoadGeoSiteSources([]GeoSiteSource{{File: messy, Tags: []string{"cn"}}}, m); err != nil {
+	if _, err := LoadGeoSiteSources([]GeoSiteSource{{File: messy, Tags: []string{"cn"}}}, m); err != nil {
 		t.Fatalf("LoadGeoSiteSources() with whitespace/relative path error = %v", err)
 	}
 	if _, ok := m.Match("sub.example.cn"); !ok {
@@ -175,8 +173,12 @@ func TestLoadGeoSiteSourcesReusesSameFile(t *testing.T) {
 		{File: file, Tags: []string{"cn"}},
 		{File: file, Tags: []string{"us"}},
 	}
-	if err := LoadGeoSiteSources(sources, m); err != nil {
+	stats, err := LoadGeoSiteSources(sources, m)
+	if err != nil {
 		t.Fatalf("LoadGeoSiteSources() error = %v", err)
+	}
+	if len(stats) != 2 || stats[0].Tag != "cn" || stats[1].Tag != "us" {
+		t.Fatalf("stats = %+v, want cn and us", stats)
 	}
 	if _, ok := m.Match("sub.example.cn"); !ok {
 		t.Fatal("first tag from reused file did not load")
@@ -193,11 +195,50 @@ func TestLoadGeoSiteSources(t *testing.T) {
 	}
 
 	m := domain.NewDomainMixMatcher()
-	if err := LoadGeoSiteSources([]GeoSiteSource{{File: file, Tags: []string{"cn"}}}, m); err != nil {
+	if _, err := LoadGeoSiteSources([]GeoSiteSource{{File: file, Tags: []string{"cn"}}}, m); err != nil {
 		t.Fatalf("LoadGeoSiteSources() error = %v", err)
 	}
 	if _, ok := m.Match("sub.example.cn"); !ok {
 		t.Fatal("loaded source did not match selected domain")
+	}
+}
+
+// Benchmarks show how the linear keyword/regexp matchers scale with the number
+// of rules a GeoSite tag contributes. Run with:
+//
+//	go test -bench BenchmarkGeoSiteMatchScaling -benchtime=200ms ./plugin/data_provider/domain_set/
+func BenchmarkGeoSiteMatchScaling(b *testing.B) {
+	counts := []int{10, 100, 1000}
+	for _, n := range counts {
+		b.Run(fmt.Sprintf("keyword/n=%d", n), func(b *testing.B) {
+			domains := make([]geoSiteDomain, 0, n)
+			for i := range n {
+				domains = append(domains, geoSiteDomain{typ: geoSiteDomainPlain, value: fmt.Sprintf("kw%04d", i)})
+			}
+			benchmarkGeoSiteMatch(b, domains)
+		})
+		b.Run(fmt.Sprintf("regexp/n=%d", n), func(b *testing.B) {
+			domains := make([]geoSiteDomain, 0, n)
+			for i := range n {
+				domains = append(domains, geoSiteDomain{typ: geoSiteDomainRegex, value: fmt.Sprintf("^host%04d\\.example\\.com$", i)})
+			}
+			benchmarkGeoSiteMatch(b, domains)
+		})
+	}
+}
+
+func benchmarkGeoSiteMatch(b *testing.B, domains []geoSiteDomain) {
+	m := domain.NewDomainMixMatcher()
+	if _, err := LoadGeoSiteData(makeGeoSiteList(geoSiteFixture{tag: "cn", domains: domains}), []string{"cn"}, m); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		// A miss scans every rule, which is the worst case for a hot path.
+		if _, ok := m.Match("www.example.com."); ok {
+			b.Fatal("unexpected match")
+		}
 	}
 }
 

@@ -63,6 +63,30 @@ func TestExecReturnsConfiguredARecords(t *testing.T) {
 	}
 }
 
+func TestExecIgnoresNonINClass(t *testing.T) {
+	plugin := &BestIP{
+		args:    &Args{ReturnCount: 1, TTL: 30},
+		v4State: NewIPFamilyState(true),
+		v6State: NewIPFamilyState(false),
+	}
+	plugin.v4State.InitFromCache([]IPDetail{{IP: netip.MustParseAddr("192.0.2.1")}})
+
+	q := new(dns.Msg)
+	q.Question = []dns.Question{{
+		Name:   "example.com.",
+		Qtype:  dns.TypeA,
+		Qclass: dns.ClassCHAOS,
+	}}
+	qCtx := query_context.NewContext(q)
+
+	if err := plugin.Exec(context.Background(), qCtx); err != nil {
+		t.Fatalf("Exec returned error: %v", err)
+	}
+	if qCtx.R() != nil {
+		t.Fatalf("Exec answered a class CH query with %v, want no response", qCtx.R())
+	}
+}
+
 func TestMatchNormalizesIPv4MappedAddress(t *testing.T) {
 	p := &BestIP{
 		args:    &Args{},

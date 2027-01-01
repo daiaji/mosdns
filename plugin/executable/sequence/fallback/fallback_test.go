@@ -84,6 +84,11 @@ func TestFallbackPreservesWinningBranchECS(t *testing.T) {
 			if qCtx.R() == nil {
 				t.Fatal("fallback did not return a response")
 			}
+			// 分支里 ecs_handler 插入的 ECS 只属于分支：fallback 不能把它带回
+			// 外层查询，否则外层后续的插件会看到一份被改过的 Q()。
+			if opts := qCtx.QOpt().Option; len(opts) != 0 {
+				t.Errorf("outer query OPT = %v, want no ECS from the winning branch", opts)
+			}
 			for _, opt := range []struct {
 				name string
 				rr   *dns.OPT
@@ -91,7 +96,6 @@ func TestFallbackPreservesWinningBranchECS(t *testing.T) {
 			}{
 				{"client response", qCtx.RespOpt(), 24},
 				{"upstream response", qCtx.UpstreamOpt(), 24},
-				{"upstream query", qCtx.QOpt(), 0},
 			} {
 				want := *subnet
 				want.SourceScope = opt.want
@@ -100,5 +104,71 @@ func TestFallbackPreservesWinningBranchECS(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 分支里插件改写的 Q() 只属于分支；fallback 之后外层查询必须保持原样，
+// 否则外层后续的 ecs_handler 会因为「Q 已有 ECS」而跳过。
+func TestFallbackDoesNotLeakBranchQueryRewrite(t *testing.T) {
+	ecs := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: net.IPv4(192, 0, 2, 0)}
+	primary := sequence.ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+		qCtx.QOpt().Option = append(qCtx.QOpt().Option, ecs)
+		qCtx.SetMark(4242)
+		qCtx.SetResponse(new(dns.Msg).SetReply(qCtx.Q()))
+		return nil
+	})
+	noResponse := sequence.ExecutableFunc(func(context.Context, *query_context.Context) error { return nil })
+	f := &fallback{
+		logger:               zap.NewNop(),
+		primary:              primary,
+		secondary:            noResponse,
+		fastFallbackDuration: time.Hour,
+	}
+
+	q := new(dns.Msg).SetQuestion("example.org.", dns.TypeA)
+	qCtx := query_context.NewContext(q)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := f.Exec(ctx, qCtx); err != nil {
+		t.Fatal(err)
+	}
+	if qCtx.R() == nil {
+		t.Fatal("fallback did not return a response")
+	}
+	if opts := qCtx.QOpt().Option; len(opts) != 0 {
+		t.Fatalf("outer query OPT = %v, want untouched", opts)
+	}
+	if !qCtx.HasMark(4242) {
+		t.Fatal("mark set by the winning branch was lost")
+	}
+}
+
+// 胜出分支的响应直接移交给外层，回灌不再深拷贝：报文指针必须保持同一个。
+func TestFallbackTransfersWinningResponseWithoutCopy(t *testing.T) {
+	q := new(dns.Msg).SetQuestion("example.org.", dns.TypeA)
+	qCtx := query_context.NewContext(q)
+
+	var branchResp *dns.Msg
+	primary := sequence.ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+		branchResp = new(dns.Msg).SetReply(qCtx.Q())
+		qCtx.SetResponse(branchResp)
+		return nil
+	})
+	noResponse := sequence.ExecutableFunc(func(context.Context, *query_context.Context) error { return nil })
+	f := &fallback{
+		logger:               zap.NewNop(),
+		primary:              primary,
+		secondary:            noResponse,
+		fastFallbackDuration: time.Hour,
+	}
+
+	if err := f.Exec(context.Background(), qCtx); err != nil {
+		t.Fatal(err)
+	}
+	if branchResp == nil {
+		t.Fatal("test setup: branch did not create a response")
+	}
+	if qCtx.R() != branchResp {
+		t.Fatalf("outer response %p, want the winning branch's response %p without a copy", qCtx.R(), branchResp)
 	}
 }

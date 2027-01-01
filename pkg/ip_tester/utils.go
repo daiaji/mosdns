@@ -137,29 +137,13 @@ func (s *speedSampler) value() float64 {
 	return s.ewma.Value()
 }
 
-// ParseIPs 从 io.Reader 解析 IP (CIDR 展开/随机取样)
-func ParseIPs(r io.Reader) ([]netip.Addr, error) {
-	return ParseIPsWithLimit(r, 256)
-}
-
-func ParseIPsWithLimit(r io.Reader, samplesPerPrefix int) ([]netip.Addr, error) {
-	return parseIPsWithLimit(r, samplesPerPrefix, rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0)))
-}
-
 // ParseIPsWithLimitFunc parses the list and calls emit for every generated IP.
 // Parsing stops as soon as emit returns false, so the caller can enforce its
-// candidate budget without expanding the whole file into memory.
+// candidate budget while generating addresses. The file itself is read into
+// memory line by line and shuffled first (see docs/best_ip.md), so a very large
+// list file costs one line slice for the duration of the call.
 func ParseIPsWithLimitFunc(r io.Reader, samplesPerPrefix int, emit func(netip.Addr) bool) error {
 	return parseIPsWithLimitFunc(r, samplesPerPrefix, rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0)), emit)
-}
-
-func parseIPsWithLimit(r io.Reader, samplesPerPrefix int, rng *rand.Rand) ([]netip.Addr, error) {
-	var ips []netip.Addr
-	err := parseIPsWithLimitFunc(r, samplesPerPrefix, rng, func(ip netip.Addr) bool {
-		ips = append(ips, ip)
-		return true
-	})
-	return ips, err
 }
 
 func parseIPsWithLimitFunc(r io.Reader, samplesPerPrefix int, rng *rand.Rand, emit func(netip.Addr) bool) error {
@@ -423,14 +407,9 @@ func DefaultLocationParser(header http.Header) string {
 	return ""
 }
 
-// NewBoundHTTPClient 构造绑定到指定 IP 的基础 HTTP Client
-// 融合 MosDNS 的 IP 绑定能力与 CFST 的 Keep-Alive 特性
-func NewBoundHTTPClient(ip netip.Addr, port int, timeout time.Duration) *http.Client {
-	return NewBoundHTTPClientWithTLS(ip, port, timeout, false)
-}
-
-// NewBoundHTTPClientWithTLS is NewBoundHTTPClient with an explicit TLS
-// verification switch for self-signed or special probe sources.
+// NewBoundHTTPClientWithTLS 构造绑定到指定 IP 的基础 HTTP Client
+// 融合 MosDNS 的 IP 绑定能力与 CFST 的 Keep-Alive 特性。
+// insecureSkipVerify 跳过 TLS 证书校验，用于自签或特殊测速源。
 func NewBoundHTTPClientWithTLS(ip netip.Addr, port int, timeout time.Duration, insecureSkipVerify bool) *http.Client {
 	connectTimeout := timeout
 	if connectTimeout <= 0 {

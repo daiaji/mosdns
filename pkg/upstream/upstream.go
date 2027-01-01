@@ -338,7 +338,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 				MaxConcurrentQueryWhileDialing: maxConcurrentQueryPreConn,
 				Logger:                         opt.Logger,
 			}),
-			t: transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialTcpNetConn}),
+			t: transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialTcpNetConn, IdleTimeout: opt.IdleTimeout}),
 		}, nil
 	case "tcp":
 		const defaultPort = 53

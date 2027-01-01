@@ -130,6 +130,86 @@ func TestRunDropsUnknownLocationWhenFiltering(t *testing.T) {
 	}
 }
 
+func TestCheckSpeedVerdicts(t *testing.T) {
+	ip := netip.MustParseAddr("192.0.2.1")
+	newTester := func(match []string) *Tester {
+		tester := NewTester(Options{
+			DownloadCount: 1,
+			DownloadTime:  time.Millisecond,
+			MinSpeed:      10,
+			MatchLocation: match,
+		}, nil, nil)
+		return tester
+	}
+
+	t.Run("accepted", func(t *testing.T) {
+		tester := newTester(nil)
+		tester.downloadSpeed = func(context.Context, netip.Addr) (float64, string, error) {
+			return 100 * 1024 * 1024, "SJC", nil
+		}
+		res, verdict, err := tester.CheckSpeed(context.Background(), ip)
+		if err != nil || verdict != SpeedOK || res.IP != ip || res.Location != "SJC" {
+			t.Fatalf("CheckSpeed = (%+v, %v, %v), want accepted SJC", res, verdict, err)
+		}
+	})
+
+	t.Run("below min speed", func(t *testing.T) {
+		tester := newTester(nil)
+		tester.downloadSpeed = func(context.Context, netip.Addr) (float64, string, error) {
+			return 1024 * 1024, "", nil
+		}
+		_, verdict, err := tester.CheckSpeed(context.Background(), ip)
+		if err != nil || verdict != SpeedBelowMin {
+			t.Fatalf("CheckSpeed verdict = %v err = %v, want SpeedBelowMin", verdict, err)
+		}
+	})
+
+	t.Run("location mismatch", func(t *testing.T) {
+		tester := newTester([]string{"SJC"})
+		tester.downloadSpeed = func(context.Context, netip.Addr) (float64, string, error) {
+			return 100 * 1024 * 1024, "LAX", nil
+		}
+		res, verdict, err := tester.CheckSpeed(context.Background(), ip)
+		if err != nil || verdict != SpeedLocationMismatch || res.Location != "LAX" {
+			t.Fatalf("CheckSpeed = (%+v, %v, %v), want location mismatch LAX", res, verdict, err)
+		}
+	})
+
+	t.Run("download error", func(t *testing.T) {
+		tester := newTester(nil)
+		tester.downloadSpeed = func(context.Context, netip.Addr) (float64, string, error) {
+			return 0, "", errDownloadFailed
+		}
+		res, _, err := tester.CheckSpeed(context.Background(), ip)
+		if !errors.Is(err, errDownloadFailed) || res.IP != ip {
+			t.Fatalf("CheckSpeed = (%+v, %v), want the download error for %s", res, err, ip)
+		}
+	})
+}
+
+func TestRunDefaultsDownloadCountWhenUnset(t *testing.T) {
+	tester := NewTester(Options{
+		Routines:      4,
+		MaxLatency:    time.Second,
+		DownloadCount: 0,
+		DownloadTime:  time.Millisecond,
+	}, fixedProber{res: ProbeResult{Latency: time.Millisecond}}, nil)
+
+	downloads := 0
+	tester.downloadSpeed = func(context.Context, netip.Addr) (float64, string, error) {
+		downloads++
+		return 100 * 1024 * 1024, "", nil
+	}
+
+	got := tester.Run(context.Background(), testIPv4List(32))
+	if len(got) != defaultDownloadCount {
+		t.Fatalf("got %d results, want the default %d", len(got), defaultDownloadCount)
+	}
+	if downloads != defaultDownloadCount {
+		t.Fatalf("download attempts = %d, want %d", downloads, defaultDownloadCount)
+	}
+}
+
 func TestPingAllCancelStopsEnqueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

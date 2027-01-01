@@ -29,9 +29,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/ip_tester"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+// deadProber 让所有探测失败，避免测试绑定真实端口。
+type deadProber struct{}
+
+func (deadProber) Probe(context.Context, netip.Addr) ip_tester.ProbeResult {
+	return ip_tester.ProbeResult{LossRate: 1}
+}
 
 func TestCheckFamilyRetriesEmptyState(t *testing.T) {
 	p := &BestIP{args: &Args{}, logger: zap.NewNop()}
@@ -68,8 +76,7 @@ func TestHasFamilySources(t *testing.T) {
 		{"both", Args{IPListFile: "ip.txt", IPv6Sets: []string{"global"}}, true, true},
 	}
 	for _, tc := range cases {
-		p := &BestIP{args: &tc.args}
-		v4, v6 := p.hasFamilySources()
+		v4, v6 := tc.args.hasFamilySources()
 		if v4 != tc.wantV4 || v6 != tc.wantV6 {
 			t.Errorf("%s: hasFamilySources() = (%v, %v), want (%v, %v)", tc.name, v4, v6, tc.wantV4, tc.wantV6)
 		}
@@ -190,21 +197,15 @@ func TestProbeTimeout(t *testing.T) {
 }
 
 func TestCheckFamilyKeepsPoolWhenAllChecksFail(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-
 	ip := netip.MustParseAddr("127.0.0.1")
 	state := NewIPFamilyState(true)
 	state.InitFromCache([]IPDetail{{IP: ip, FirstSeen: time.Now().Add(-time.Hour).Unix()}})
 	p := &BestIP{
-		args:    &Args{Port: port, HealthMaxRetries: 1, MaxLatency: 200},
-		logger:  zap.NewNop(),
-		v4State: state,
-		v6State: NewIPFamilyState(false),
+		args:          &Args{Port: 443, HealthMaxRetries: 1, MaxLatency: 200},
+		logger:        zap.NewNop(),
+		v4State:       state,
+		v6State:       NewIPFamilyState(false),
+		aliveOverride: func(context.Context, netip.Addr) bool { return false },
 	}
 
 	p.checkFamily(context.Background(), state, "IPv4", true, false, time.Now().Add(-time.Hour), nil)
@@ -385,26 +386,22 @@ func TestLoadIPsFromFileSkipsOtherFamily(t *testing.T) {
 }
 
 func TestPerformHealthCheckDoesNotUpdateSpeedTimeWithoutSpeedCheck(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-
 	state := NewIPFamilyState(true)
 	state.InitFromCache([]IPDetail{{IP: netip.MustParseAddr("127.0.0.1"), FirstSeen: time.Now().Add(-time.Hour).Unix()}})
 	p := &BestIP{
 		args: &Args{
-			Port:               port,
+			Port:               443,
 			HealthMaxRetries:   1,
 			MaxLatency:         200,
 			Routines:           1,
 			SpeedCheckInterval: 1,
 		},
-		logger:  zap.NewNop(),
-		v4State: state,
-		v6State: NewIPFamilyState(false),
+		logger: zap.NewNop(),
+		// 所有候选都探测失败：没有存活 IP 时不会触发下载测速，正好验证
+		// lastSpeedCheckTime 不被改动。
+		v4State:       state,
+		v6State:       NewIPFamilyState(false),
+		aliveOverride: func(context.Context, netip.Addr) bool { return false },
 	}
 	old := time.Now().Add(-time.Hour)
 	p.lastSpeedCheckTime = old
@@ -455,7 +452,7 @@ func TestStartLoopRetriesStartupWithoutCandidates(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
-	for logs.FilterMessage("没有可用候选 IP，稍后重试").Len() == 0 {
+	for logs.FilterMessage("no candidate IP available, retrying later").Len() == 0 {
 		if time.Now().After(deadline) {
 			close(closeSignal)
 			<-done
@@ -472,20 +469,12 @@ func TestStartLoopRetriesStartupWithoutCandidates(t *testing.T) {
 }
 
 func TestRunTaskAllCandidatesFailDoesNotLockScanTime(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-
 	file := filepath.Join(t.TempDir(), "ips.txt")
 	if err := os.WriteFile(file, []byte("127.0.0.1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a := &Args{
 		IPListFile:          file,
-		Port:                port,
 		PingTimes:           1,
 		Routines:            1,
 		MaxLatency:          10,
@@ -497,11 +486,11 @@ func TestRunTaskAllCandidatesFailDoesNotLockScanTime(t *testing.T) {
 	}
 	a.init()
 	p := &BestIP{
-		args:         a,
-		logger:       zap.NewNop(),
-		downloadPort: port,
-		v4State:      NewIPFamilyState(true),
-		v6State:      NewIPFamilyState(false),
+		args:           a,
+		logger:         zap.NewNop(),
+		v4State:        NewIPFamilyState(true),
+		v6State:        NewIPFamilyState(false),
+		proberOverride: deadProber{},
 	}
 	sig := make(chan struct{})
 	if ok := p.runTask(sig); ok {

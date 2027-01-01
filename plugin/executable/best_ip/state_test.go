@@ -54,6 +54,31 @@ func TestIPFamilyStateReplaceAllRetainsHistory(t *testing.T) {
 	}
 }
 
+func TestTopIPsReturnsPrefixInOrder(t *testing.T) {
+	state := NewIPFamilyState(true)
+	state.InitFromCache([]IPDetail{
+		{IP: netip.MustParseAddr("192.0.2.1")},
+		{IP: netip.MustParseAddr("192.0.2.2")},
+		{IP: netip.MustParseAddr("192.0.2.3")},
+	})
+
+	got := state.TopIPs(2)
+	if len(got) != 2 || got[0] != netip.MustParseAddr("192.0.2.1") || got[1] != netip.MustParseAddr("192.0.2.2") {
+		t.Fatalf("TopIPs(2) = %v, want [192.0.2.1 192.0.2.2]", got)
+	}
+	if all := state.TopIPs(5); len(all) != 3 {
+		t.Fatalf("TopIPs(5) = %v, want all 3 addresses", all)
+	}
+	if none := state.TopIPs(0); none != nil {
+		t.Fatalf("TopIPs(0) = %v, want nil", none)
+	}
+	// The returned slice must not alias the internal one.
+	got[0] = netip.Addr{}
+	if again := state.TopIPs(2); again[0] != netip.MustParseAddr("192.0.2.1") {
+		t.Fatalf("TopIPs returned an aliased slice: %v", again)
+	}
+}
+
 func TestIPFamilyStateInitFromCacheValidatesFamily(t *testing.T) {
 	state := NewIPFamilyState(true)
 	state.InitFromCache([]IPDetail{
@@ -95,10 +120,15 @@ func TestIPFamilyStateReplaceAllNormalizesAndDeduplicates(t *testing.T) {
 func TestIPFamilyStateReplaceAllKeepsOldStateOnEmptyResult(t *testing.T) {
 	state := NewIPFamilyState(false)
 	ip := netip.MustParseAddr("2001:db8::1")
-	state.InitFromCache([]IPDetail{{IP: ip, FirstSeen: time.Now().Unix()}})
+	// A first_seen older than an hour would have been reported as dead by the
+	// old code even though the pool is kept untouched.
+	state.InitFromCache([]IPDetail{{IP: ip, FirstSeen: time.Now().Add(-2 * time.Hour).Unix()}})
 
-	state.ReplaceAll(nil, time.Now().Unix())
+	newLogs, deadLogs := state.ReplaceAll(nil, time.Now().Unix())
 
+	if len(newLogs) != 0 || len(deadLogs) != 0 {
+		t.Fatalf("newLogs=%v deadLogs=%v, want both empty when the old pool is kept", newLogs, deadLogs)
+	}
 	got := state.GetIPs()
 	if len(got) != 1 || got[0] != ip {
 		t.Fatalf("state IPs = %v, want [%s]", got, ip)
