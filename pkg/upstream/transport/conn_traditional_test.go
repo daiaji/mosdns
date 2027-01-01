@@ -38,15 +38,15 @@ import (
 
 type dummyEchoNetConn struct {
 	net.Conn
-	rErrProb float64
-	rLatency time.Duration
-	wErrProb float64
-
+	rErrProb    float64
+	rLatency    time.Duration
+	wErrProb    float64
+	rErrGate    <-chan struct{}
 	closeOnce   sync.Once
 	closeNotify chan struct{}
 }
 
-func newDummyEchoNetConn(rErrProb float64, rLatency time.Duration, wErrProb float64) NetConn {
+func newDummyEchoNetConn(rErrProb float64, rLatency time.Duration, wErrProb float64) *dummyEchoNetConn {
 	c1, c2 := net.Pipe()
 	go func() {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -91,6 +91,10 @@ func probTrue(p float64) bool {
 }
 
 func (d *dummyEchoNetConn) Read(p []byte) (n int, err error) {
+	if d.rErrGate != nil {
+		<-d.rErrGate
+		return 0, errors.New("read err")
+	}
 	if probTrue(d.rErrProb) {
 		return 0, errors.New("read err")
 	}
@@ -137,13 +141,7 @@ func Test_dnsConn_exchange(t *testing.T) {
 			wErrProb: 1,
 			wantMsg:  false, wantErr: true,
 		},
-		{
-			name:     "read err",
-			rErrProb: 1,
-			rLatency: 0,
-			wErrProb: 0,
-			wantMsg:  false, wantErr: true,
-		},
+
 		{
 			name:     "read timeout",
 			rErrProb: 0,
@@ -208,6 +206,37 @@ func Test_dnsConn_exchange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_dnsConn_exchange_readErr(t *testing.T) {
+	r := require.New(t)
+	c := newDummyEchoNetConn(0, 0, 0)
+	gate := make(chan struct{})
+	var closeOnce sync.Once
+	closeGate := func() { closeOnce.Do(func() { close(gate) }) }
+	c.rErrGate = gate
+	dc := NewDnsConn(TraditionalDnsConnOpts{
+		WithLengthHeader: true,
+		IdleTimeout:      time.Second,
+	}, c)
+	defer dc.Close()
+	defer closeGate()
+
+	q := new(dns.Msg)
+	q.SetQuestion("test.", dns.TypeA)
+	queryPayload, err := q.Pack()
+	r.NoError(err)
+
+	rec, closed := dc.ReserveNewQuery()
+	r.False(closed)
+	r.NotNil(rec)
+
+	closeGate()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	respPayload, err := rec.ExchangeReserved(ctx, queryPayload)
+	r.Error(err)
+	r.Nil(respPayload)
 }
 
 // TODO: 测试 maxconcurrentquery。

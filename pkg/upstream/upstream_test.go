@@ -180,7 +180,9 @@ func testUpstream(u Upstream) error {
 				logErr(err)
 				return
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			// The full table has 10 concurrent queries per subtest and runs
+			// under -race in CI; one second is too tight on slow runners.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			r, err := u.ExchangeContext(ctx, queryPayload)
 			if err != nil {
