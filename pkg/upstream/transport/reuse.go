@@ -200,14 +200,23 @@ func (t *ReuseConnTransport) getIdleConn() (*reusableConn, error) {
 // It always returns a nil error.
 func (t *ReuseConnTransport) Close() error {
 	t.m.Lock()
-	defer t.m.Unlock()
 	if t.closed {
+		t.m.Unlock()
 		return nil
 	}
 	t.closed = true
+	conns := make([]*reusableConn, 0, len(t.conns))
 	for c := range t.conns {
+		conns = append(conns, c)
 		delete(t.conns, c)
 		delete(t.idleConns, c)
+	}
+	t.m.Unlock()
+
+	// Close connections after releasing t.m: readLoop's closeWithErr holds a
+	// conn's closeOnce and then locks t.m, so calling closeWithErrByTransport
+	// while holding t.m can deadlock with it.
+	for _, c := range conns {
 		c.closeWithErrByTransport(ErrClosedTransport)
 	}
 	t.ctxCancel(ErrClosedTransport)

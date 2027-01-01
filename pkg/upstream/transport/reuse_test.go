@@ -21,6 +21,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -118,6 +119,57 @@ func Test_ReuseConnTransport_Read_err_and_close(t *testing.T) {
 
 	r.Equal(0, connNum)
 	r.Equal(0, idledConnNum)
+}
+
+// closeLocksTransportConn is a NetConn whose Close takes the transport lock.
+// ReuseConnTransport.Close must release that lock before closing connections:
+// readLoop's closeWithErr holds the connection's closeOnce and then takes the
+// transport lock, so holding it across conn.Close() deadlocks with readLoop.
+type closeLocksTransportConn struct {
+	NetConn
+	rt      *ReuseConnTransport
+	readErr chan struct{}
+}
+
+func (c *closeLocksTransportConn) Read([]byte) (int, error) {
+	<-c.readErr
+	return 0, errors.New("read err")
+}
+
+func (c *closeLocksTransportConn) Close() error {
+	c.rt.m.Lock()
+	c.rt.m.Unlock()
+	return c.NetConn.Close()
+}
+
+func Test_ReuseConnTransport_CloseDoesNotHoldLockWhileClosingConn(t *testing.T) {
+	rt := NewReuseConnTransport(ReuseConnOpts{
+		DialContext: func(context.Context) (NetConn, error) {
+			return nil, errors.New("dial is not used in this test")
+		},
+	})
+	conn := &closeLocksTransportConn{
+		NetConn: newDummyEchoNetConn(0, 0, 0),
+		rt:      rt,
+		readErr: make(chan struct{}),
+	}
+	if rc := rt.newReusableConn(conn); rc == nil {
+		t.Fatal("newReusableConn returned nil")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = rt.Close()
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		close(conn.readErr)
+		t.Fatal("Close deadlocked while holding the transport lock across conn.Close")
+	}
+	close(conn.readErr)
 }
 
 func Test_ReuseConnTransport_conn_lose_and_close(t *testing.T) {
