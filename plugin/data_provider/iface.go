@@ -20,14 +20,31 @@
 package data_provider
 
 import (
+	"net/netip"
+
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
 )
 
+// DomainMatcherProvider is implemented by domain data providers.
 type DomainMatcherProvider interface {
 	GetDomainMatcher() domain.Matcher[struct{}]
 }
 
+// IPMatcherProvider is implemented by IP data providers.
 type IPMatcherProvider interface {
 	GetIPMatcher() netlist.Matcher
+}
+
+// PrefixProvider is implemented by IP data providers that can export their
+// prefixes, such as ip_set and best_ip consumers.
+//
+// The returned slice is a copy owned by the caller. Prefixes use the
+// netlist.List internal representation: IPv4 prefixes are stored as IPv4-mapped
+// IPv6 addresses with the mask length increased by 96 (192.0.2.0/24 is
+// returned as ::ffff:c000:200/120). Use netip.Prefix.Addr().Unmap() and
+// subtract 96 from Bits() to recover a plain IPv4 prefix; see
+// netlist.List.GetPrefixes.
+type PrefixProvider interface {
+	GetPrefixes() []netip.Prefix
 }

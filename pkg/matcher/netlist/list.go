@@ -142,6 +142,16 @@ func (list *List) Contains(addr netip.Addr) bool {
 	return list.e[i-1].Contains(addr)
 }
 
+// GetPrefixes returns a copy of the internal prefix list.
+//
+// Prefixes use the same 4-in-6 representation as Contains: IPv4 prefixes have
+// their mask length increased by 96, so 192.0.2.0/24 comes back as
+// ::ffff:c000:200/120. Recover a plain IPv4 prefix with
+// netip.Prefix.Addr().Unmap() and Bits()-96.
+func (list *List) GetPrefixes() []netip.Prefix {
+	return append([]netip.Prefix(nil), list.e...)
+}
+
 func to6(addr netip.Addr) netip.Addr {
 	if addr.Is6() {
 		return addr

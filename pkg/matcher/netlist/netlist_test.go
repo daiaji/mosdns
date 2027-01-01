@@ -116,3 +116,39 @@ func TestIPNetList_New_And_Contains(t *testing.T) {
 		})
 	}
 }
+
+// TestGetPrefixesUsesInternalIPv4MappedForm pins the representation documented
+// on List.GetPrefixes: IPv4 prefixes are exported as 4-in-6 with bits+96.
+func TestGetPrefixesUsesInternalIPv4MappedForm(t *testing.T) {
+	list := NewList()
+	list.Append(netip.MustParsePrefix("192.0.2.0/24"))
+	list.Append(netip.MustParsePrefix("2001:db8::/32"))
+	list.Sort()
+
+	got := list.GetPrefixes()
+	if len(got) != 2 {
+		t.Fatalf("GetPrefixes returned %d prefixes, want 2: %v", len(got), got)
+	}
+
+	var v4 *netip.Prefix
+	for i := range got {
+		if got[i].Addr().Is4In6() {
+			v4 = &got[i]
+		}
+	}
+	if v4 == nil {
+		t.Fatalf("no 4-in-6 prefix in %v", got)
+	}
+	if v4.Bits() != 120 || !v4.Addr().Is6() {
+		t.Fatalf("IPv4 prefix = %s, want ::ffff:c000:200/120", *v4)
+	}
+	if addr, bits := v4.Addr().Unmap(), v4.Bits()-96; addr.String() != "192.0.2.0" || bits != 24 {
+		t.Fatalf("recovered prefix = %s/%d, want 192.0.2.0/24", addr, bits)
+	}
+
+	// The returned slice is a copy; mutating it must not touch the list.
+	got[0] = netip.Prefix{}
+	if again := list.GetPrefixes(); len(again) != 2 || !again[0].IsValid() {
+		t.Fatalf("GetPrefixes returned the internal slice: %v", again)
+	}
+}

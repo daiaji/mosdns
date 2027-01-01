@@ -1,0 +1,42 @@
+plugins:
+  - tag: cloudflare_v4
+    type: ip_set
+    args:
+      ips:
+        - 173.245.48.0/20
+        - 103.21.244.0/22
+
+  - tag: cloudflare_v6
+    type: ip_set
+    args:
+      ips:
+        - 2400:cb00::/32
+        - 2606:4700::/32
+
+  - tag: cloudflare_best
+    type: best_ip
+    args:
+      ipv4_sets:
+        - cloudflare_v4
+      ipv6_sets:
+        - cloudflare_v6
+      url: https://speed.cloudflare.com/__down?bytes=50000000
+      port: 443
+      return_count: 2
+      ttl: 60
+      interval: 3600
+      speed_check_interval: 14400
+      routines: 100
+      test_count: 10
+      download_time: 5
+      min_speed: 15
+      max_latency: 200
+      max_loss_rate: 0.2
+      max_samples_per_prefix: 128
+      max_total_samples: 5000
+      cache_file: ./best_ip_cache.json
+
+  - tag: cf_rewrite
+    type: sequence
+    args:
+      - exec: $cloudflare_best

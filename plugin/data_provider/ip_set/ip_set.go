@@ -22,12 +22,13 @@ package ip_set
 import (
 	"bytes"
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/coremain"
-	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
-	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
 	"net/netip"
 	"os"
 	"strings"
+
+	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
+	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
 )
 
 const PluginType = "ip_set"
@@ -47,6 +48,7 @@ type Args struct {
 }
 
 var _ data_provider.IPMatcherProvider = (*IPSet)(nil)
+var _ data_provider.PrefixProvider = (*IPSet)(nil)
 
 type IPSet struct {
 	mg []netlist.Matcher
@@ -54,6 +56,10 @@ type IPSet struct {
 
 func (d *IPSet) GetIPMatcher() netlist.Matcher {
 	return MatcherGroup(d.mg)
+}
+
+func (d *IPSet) GetPrefixes() []netip.Prefix {
+	return MatcherGroup(d.mg).GetPrefixes()
 }
 
 func NewIPSet(bp *coremain.BP, args *Args) (*IPSet, error) {
@@ -132,6 +138,19 @@ func LoadFromFile(f string, l *netlist.List) error {
 }
 
 type MatcherGroup []netlist.Matcher
+
+var _ data_provider.PrefixProvider = MatcherGroup(nil)
+
+// GetPrefixes 递归导出组内所有前缀，使嵌套的 ip_set 也能被 best_ip 使用。
+func (mg MatcherGroup) GetPrefixes() []netip.Prefix {
+	var out []netip.Prefix
+	for _, m := range mg {
+		if pp, ok := m.(data_provider.PrefixProvider); ok {
+			out = append(out, pp.GetPrefixes()...)
+		}
+	}
+	return out
+}
 
 func (mg MatcherGroup) Match(addr netip.Addr) bool {
 	for _, m := range mg {
