@@ -231,3 +231,22 @@ func (s *vServer) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 	time.Sleep(s.latency)
 	w.WriteMsg(r)
 }
+
+func TestTryTrimIpv6Brackets(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"example.com", "example.com"},
+		{"::1", "::1"},
+		{"[::1]", "::1"},
+		{"[2001:db8::1]", "2001:db8::1"},
+		{"[]", ""},
+	}
+	for _, tt := range tests {
+		if got := tryTrimIpv6Brackets(tt.in); got != tt.want {
+			t.Errorf("tryTrimIpv6Brackets(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
